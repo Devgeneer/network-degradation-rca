@@ -2,9 +2,13 @@ FROM apache/airflow:2.10.5-python3.12
 
 USER root
 COPY --from=ghcr.io/astral-sh/uv:0.11.20 /uv /usr/local/bin/uv
-RUN mkdir -p /opt/telecom-build /home/airflow/mlflow /home/airflow/datasets \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system safe.directory /opt/airflow/project \
+    && mkdir -p /opt/telecom-build /home/airflow/mlflow /home/airflow/datasets \
     && chown -R airflow:root /opt/telecom-build /home/airflow/mlflow /home/airflow/datasets \
-    && chmod 0775 /home/airflow/datasets
+    && chmod 0775 /home/airflow/mlflow /home/airflow/datasets
 
 USER airflow
 COPY --chown=airflow:root pyproject.toml /opt/telecom-build/pyproject.toml

@@ -94,14 +94,27 @@ services:
     <<: *airflow-common
     environment:
       <<: *airflow-environment
-      _AIRFLOW_DB_MIGRATE: "true"
-      _AIRFLOW_WWW_USER_CREATE: "true"
-      _AIRFLOW_WWW_USER_USERNAME: "${AIRFLOW_ADMIN_USER:-admin}"
-      _AIRFLOW_WWW_USER_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?Укажите AIRFLOW_ADMIN_PASSWORD в .env}"
+      AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:-admin}"
+      AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?Укажите AIRFLOW_ADMIN_PASSWORD в .env}"
     depends_on:
       postgres:
         condition: service_healthy
-    command: ["airflow", "version"]
+    command:
+      - bash
+      - -euo
+      - pipefail
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username "$${AIRFLOW_ADMIN_USER}" \
+          --firstname Airflow \
+          --lastname Admin \
+          --role Admin \
+          --email admin@example.com \
+          --password "$${AIRFLOW_ADMIN_PASSWORD}"
+        airflow dags reserialize
+        airflow dags list -o plain | awk '$$1 == "telecom_pipeline" {found=1} END {exit !found}'
 
   airflow-webserver:
     <<: *airflow-common

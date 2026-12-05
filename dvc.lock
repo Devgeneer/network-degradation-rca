@@ -18,8 +18,8 @@ stages:
       size: 2992
     - path: src/telecom_ml/etl.py
       hash: md5
-      md5: 37bf0773948b90b5ddbaf6c708a41af8
-      size: 19886
+      md5: d2c0a80cab687ae955b0887f70678a49
+      size: 20234
     - path: uv.lock
       hash: md5
       md5: 1b5e611047ed54e7f4acd956c8fbed4a
@@ -45,13 +45,13 @@ stages:
     outs:
     - path: data/processed/sessions.parquet
       hash: md5
-      md5: 6f9a81707aa8a19af61af07e7a00cbe6
-      size: 129881489
+      md5: c8a76862114f01eab20465fa68c3b084
+      size: 129881391
     - path: data/processed/stations.parquet
       hash: md5
-      md5: 539b9ea2ee20aceaa6b086bf67edc2ae
+      md5: 1ac9a55d1315d01df51cf234c4576d0c
       size: 51553
     - path: reports/etl_report.json
       hash: md5
-      md5: 0eb23576350c7481dae1ec5e95fc6139
+      md5: 02dff4ed4b6925f04898f447135dbf78
       size: 842

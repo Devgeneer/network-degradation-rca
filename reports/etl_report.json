@@ -14,10 +14,10 @@
     "data_9.1~9.15.xlsx": 562779
   },
   "raw_rows": 6952921,
-  "duplicates_removed": 2044,
+  "duplicates_removed": 2055,
   "before_data_start_removed": 1114,
   "negative_duration_removed": 0,
-  "output_rows": 6949763,
+  "output_rows": 6949752,
   "unknown_station_rows": 715894,
   "invalid_shanghai_rows": 82375,
   "zero_duration_rows": 99151,

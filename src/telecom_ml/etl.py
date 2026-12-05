@@ -22,14 +22,12 @@ INPUT_COLUMNS = (
     "longitude",
     "user id",
 )
-SESSION_COLUMNS = (
-    "month",
-    "date",
+SESSION_KEY_COLUMNS = (
+    "user_id",
     "start_time",
     "end_time",
     "latitude",
     "longitude",
-    "user_id",
 )
 EXCEL_EPOCH_SECONDS = int(
     (datetime(1899, 12, 30) - datetime(1970, 1, 1)).total_seconds()
@@ -102,23 +100,26 @@ def read_sessions(path: Path) -> pl.DataFrame:
     return frame
 
 
-def _spatial_median(points: list[tuple[float, float]]) -> tuple[float, float]:
-    reference_latitude = sum(point[0] for point in points) / len(points)
+def _spatial_median(
+    points: list[tuple[float, float, int]],
+) -> tuple[float, float]:
+    total_count = sum(count for _, _, count in points)
+    reference_latitude = sum(lat * count for lat, _, count in points) / total_count
     longitude_scale = math.cos(math.radians(reference_latitude))
-    projected = [(lon * longitude_scale, lat) for lat, lon in points]
-    x = sum(point[0] for point in projected) / len(projected)
-    y = sum(point[1] for point in projected) / len(projected)
+    projected = [(lon * longitude_scale, lat, count) for lat, lon, count in points]
+    x = sum(point_x * count for point_x, _, count in projected) / total_count
+    y = sum(point_y * count for _, point_y, count in projected) / total_count
 
-    for _ in range(1000):
+    for _ in range(5000):
         weighted_x = weighted_y = total_weight = residual_x = residual_y = 0.0
         coincident = 0
-        for point_x, point_y in projected:
+        for point_x, point_y, count in projected:
             dx, dy = point_x - x, point_y - y
             distance = math.hypot(dx, dy)
             if distance < 1e-12:
-                coincident += 1
+                coincident += count
                 continue
-            weight = 1.0 / distance
+            weight = count / distance
             total_weight += weight
             weighted_x += point_x * weight
             weighted_y += point_y * weight
@@ -132,12 +133,10 @@ def _spatial_median(points: list[tuple[float, float]]) -> tuple[float, float]:
         ratio = coincident / residual if coincident else 0.0
         next_x = ratio * x + (1 - ratio) * weighted_x / total_weight
         next_y = ratio * y + (1 - ratio) * weighted_y / total_weight
-        if math.hypot(next_x - x, next_y - y) < 1e-10:
+        if math.hypot(next_x - x, next_y - y) < 1e-7:
             x, y = next_x, next_y
             break
         x, y = next_x, next_y
-    else:
-        raise RuntimeError("Не удалось вычислить пространственную медиану координат")
     return y, x / longitude_scale
 
 
@@ -172,7 +171,8 @@ def infer_station_coordinates(
             .otherwise(pl.col("previous_station"))
             .alias("neighbor_station_id"),
         )
-        .unique()
+        .group_by("station_id", "neighbor_station_id")
+        .agg(pl.len().alias("handovers"))
         .join(
             stations.lazy().select(
                 pl.col("station_id").alias("neighbor_station_id"),
@@ -189,7 +189,11 @@ def infer_station_coordinates(
     for group in pairs.group_by("station_id", maintain_order=True):
         station_id, neighbors = group
         points = list(
-            zip(neighbors["latitude"].to_list(), neighbors["longitude"].to_list())
+            zip(
+                neighbors["latitude"].to_list(),
+                neighbors["longitude"].to_list(),
+                neighbors["handovers"].to_list(),
+            )
         )
         latitude, longitude = _spatial_median(points)
         rows.append((station_id[0], latitude, longitude, len(points)))
@@ -282,7 +286,7 @@ def run_etl(config: ETLConfig) -> dict:
             frame = read_sessions(path)
             input_rows[path.name] = len(frame)
             partitions = frame.with_columns(
-                (pl.struct(SESSION_COLUMNS).hash(seed=42) % PARTITIONS)
+                (pl.struct(SESSION_KEY_COLUMNS).hash(seed=42) % PARTITIONS)
                 .cast(pl.UInt8)
                 .alias("_partition")
             ).partition_by("_partition", as_dict=True)
@@ -303,7 +307,12 @@ def run_etl(config: ETLConfig) -> dict:
                 deduplicated_path = work_path / f"deduplicated-{bucket:02}.parquet"
                 (
                     pl.scan_parquet(paths, parallel="none", low_memory=True)
-                    .unique(subset=SESSION_COLUMNS, keep="first")
+                    .sort("source_file", "month", "date", maintain_order=True)
+                    .unique(
+                        subset=SESSION_KEY_COLUMNS,
+                        keep="first",
+                        maintain_order=True,
+                    )
                     .sink_parquet(
                         deduplicated_path, compression="zstd", engine="streaming"
                     )

@@ -6,6 +6,7 @@ import hashlib
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -19,6 +20,62 @@ EXPECTED_FILES = {
     for month in range(6, 12)
     for start, end in ((1, 15), (16, 30 if month in (6, 9, 11) else 31))
 }
+
+
+def is_wsl() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        osrelease = Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return "microsoft" in osrelease.lower()
+
+
+def linux_airflow_uid() -> str:
+    uid = os.getuid()
+    if uid == 0:
+        raise ValueError("Запускайте bootstrap без sudo, от обычного пользователя.")
+    if os.environ.get("DOCKER_HOST", "").startswith(f"unix:///run/user/{uid}/"):
+        return "0"
+    try:
+        info = subprocess.run(
+            [
+                "docker",
+                "info",
+                "--format",
+                "{{.OperatingSystem}}|{{.SecurityOptions}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except OSError:
+        return str(uid)
+    if info.returncode == 0:
+        os_name, _, security = info.stdout.strip().lower().partition("|")
+        if "name=rootless" in security or "name=userns" in security:
+            return "0"
+        if "docker desktop" in os_name and not is_wsl():
+            return "0"
+        return str(uid)
+    try:
+        context = subprocess.run(
+            ["docker", "context", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except OSError:
+        return str(uid)
+    if context.returncode == 0 and context.stdout.strip() in {
+        "desktop-linux",
+        "rootless",
+    }:
+        return "0"
+    return str(uid)
 
 
 def prepare_env(root: Path) -> None:
@@ -37,9 +94,7 @@ def prepare_env(root: Path) -> None:
         "MLFLOW_PORT": "5001",
     }
     if sys.platform.startswith("linux"):
-        if os.getuid() == 0:
-            raise ValueError("Запускайте bootstrap без sudo, от обычного пользователя.")
-        values["AIRFLOW_UID"] = str(os.getuid())
+        values["AIRFLOW_UID"] = linux_airflow_uid()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as file:
         file.writelines(f"{key}={value}\n" for key, value in values.items())
@@ -56,18 +111,22 @@ def digest(file) -> str:
 def download_archive(destination: Path) -> None:
     import gdown
 
-    result = gdown.download(
-        url=ARCHIVE_URL,
-        output=str(destination),
-        fuzzy=True,
-        quiet=False,
-        use_cookies=False,
+    error_message = (
+        "Не удалось скачать архив из Google Drive. "
+        "Повторите make bootstrap или укажите ARCHIVE с локальным ZIP."
     )
-    if result is None:
-        raise RuntimeError(
-            "Не удалось скачать архив из Google Drive. "
-            "Повторите make bootstrap или укажите ARCHIVE с локальным ZIP."
+    try:
+        result = gdown.download(
+            url=ARCHIVE_URL,
+            output=str(destination),
+            fuzzy=True,
+            quiet=False,
+            use_cookies=False,
         )
+    except Exception as exc:
+        raise RuntimeError(error_message) from exc
+    if result is None:
+        raise RuntimeError(error_message)
 
 
 def cached_archive(cache_dir: Path) -> Path:
@@ -122,7 +181,9 @@ def prepare_data(root: Path, archive: Path | None) -> None:
                             shutil.copyfileobj(src, dst)
                         temporary.replace(target)
         print("SHA-256 архива проверен; исходные файлы подготовлены.")
-    actual = {path.name for path in raw.glob("*.xlsx")}
+    actual = {
+        path.name for path in raw.glob("*.xlsx") if not path.name.startswith("~$")
+    }
     if actual != EXPECTED_FILES:
         raise ValueError(
             "В data/raw нужны 12 XLSX из Shanghai Telecom. "
@@ -135,19 +196,35 @@ def prepare_data(root: Path, archive: Path | None) -> None:
         print("Найдены 12 XLSX; для сверки содержимого укажите ARCHIVE.")
 
 
+def has_raw_files(root: Path) -> bool:
+    raw = root / "data" / "raw"
+    if not raw.is_dir():
+        return False
+    actual = {
+        path.name for path in raw.glob("*.xlsx") if not path.name.startswith("~$")
+    }
+    return actual == EXPECTED_FILES and all(
+        (raw / name).stat().st_size > 0 for name in EXPECTED_FILES
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--archive", type=Path)
     mode.add_argument("--cache-dir", type=Path)
     mode.add_argument("--env-only", action="store_true")
+    parser.add_argument("--if-missing", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     try:
         if args.env_only:
             prepare_env(root)
         elif args.cache_dir is not None:
-            prepare_data(root, cached_archive(args.cache_dir))
+            if args.if_missing and has_raw_files(root):
+                print("Найдены 12 XLSX в data/raw; скачивание не требуется.")
+            else:
+                prepare_data(root, cached_archive(args.cache_dir))
         else:
             prepare_data(root, args.archive)
             prepare_env(root)

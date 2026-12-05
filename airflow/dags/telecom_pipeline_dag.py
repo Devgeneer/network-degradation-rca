@@ -16,6 +16,7 @@ with DAG(
     BashOperator(
         task_id="dvc_repro",
         bash_command=(
+            "set -euo pipefail && "
             "cd /opt/airflow/project && "
             "export PATH=/home/airflow/telecom-venv/bin:$PATH && "
             "dvc repro"

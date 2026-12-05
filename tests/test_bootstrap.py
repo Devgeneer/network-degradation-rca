@@ -38,8 +38,43 @@ def test_env_is_private_and_existing_settings_are_preserved(tmp_path):
 def test_linux_and_wsl_use_host_uid_for_bind_mounts(tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap.sys, "platform", "linux")
     monkeypatch.setattr(bootstrap.os, "getuid", lambda: 1000)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setattr(
+        bootstrap.subprocess,
+        "run",
+        lambda *args, **kwargs: bootstrap.subprocess.CompletedProcess(
+            args[0], 0, stdout="Docker Desktop|[name=seccomp]\n", stderr=""
+        ),
+    )
+    monkeypatch.setattr(bootstrap, "is_wsl", lambda: True)
     bootstrap.prepare_env(tmp_path)
     assert "AIRFLOW_UID=1000\n" in (tmp_path / ".env").read_text()
+
+
+@pytest.mark.parametrize(
+    "docker_info",
+    [
+        "Docker Desktop|[name=seccomp]",
+        "Ubuntu 24.04 LTS|[name=seccomp,name=rootless]",
+        "Ubuntu 24.04 LTS|[name=userns]",
+    ],
+)
+def test_linux_desktop_and_rootless_map_to_container_root(
+    tmp_path, monkeypatch, docker_info
+):
+    monkeypatch.setattr(bootstrap.sys, "platform", "linux")
+    monkeypatch.setattr(bootstrap.os, "getuid", lambda: 1000)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setattr(bootstrap, "is_wsl", lambda: False)
+    monkeypatch.setattr(
+        bootstrap.subprocess,
+        "run",
+        lambda *args, **kwargs: bootstrap.subprocess.CompletedProcess(
+            args[0], 0, stdout=f"{docker_info}\n", stderr=""
+        ),
+    )
+    bootstrap.prepare_env(tmp_path)
+    assert "AIRFLOW_UID=0\n" in (tmp_path / ".env").read_text()
 
 
 def test_linux_root_cannot_create_root_owned_environment(tmp_path, monkeypatch):
@@ -147,3 +182,26 @@ def test_corrupt_cache_is_replaced_only_after_verified_download(tmp_path, monkey
         lambda destination: shutil.copyfile(source, destination),
     )
     assert bootstrap.cached_archive(cache).read_bytes() == source.read_bytes()
+
+
+def test_gdown_quota_exception_gives_actionable_fallback(tmp_path, monkeypatch):
+    import gdown
+    from gdown.exceptions import FileURLRetrievalError
+
+    def blocked(*args, **kwargs):
+        raise FileURLRetrievalError("Too many users have viewed or downloaded")
+
+    monkeypatch.setattr(gdown, "download", blocked)
+    with pytest.raises(RuntimeError, match="ARCHIVE"):
+        bootstrap.download_archive(tmp_path / "dataset.zip")
+
+
+def test_excel_lock_files_and_if_missing_do_not_break_local_workflow(
+    tmp_path, monkeypatch
+):
+    archive = archive_for(tmp_path, monkeypatch)
+    bootstrap.prepare_data(tmp_path, archive)
+    lock_file = tmp_path / "data" / "raw" / "~$data_6.1~6.15.xlsx"
+    lock_file.write_bytes(b"excel lock")
+    bootstrap.prepare_data(tmp_path, None)
+    assert bootstrap.has_raw_files(tmp_path)

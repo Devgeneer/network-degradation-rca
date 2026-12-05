@@ -7,7 +7,7 @@ import pytest
 from openpyxl import Workbook
 
 from telecom_ml.config import ETLConfig
-from telecom_ml.etl import read_sessions, run_etl, run_tracked_etl
+from telecom_ml.etl import _spatial_median, read_sessions, run_etl, run_tracked_etl
 
 HEADERS = (
     "month",
@@ -92,13 +92,14 @@ def test_etl_cleaning_station_ids_and_flags(tmp_path):
         row(start, start + timedelta(seconds=5), 40.0, 130.0, "bad-coordinate"),
     ]
     write_excel(config.raw_dir / "a.xlsx", rows)
-    write_excel(config.raw_dir / "b.xlsx", [normal])
+    reexported = (201406, 2, *normal[2:])
+    write_excel(config.raw_dir / "b.xlsx", [normal, reexported])
 
     report = run_etl(config)
     sessions = pl.read_parquet(config.processed_dir / "sessions.parquet")
     stations = pl.read_parquet(config.processed_dir / "stations.parquet")
 
-    assert (report["raw_rows"], report["duplicates_removed"]) == (10, 1)
+    assert (report["raw_rows"], report["duplicates_removed"]) == (11, 2)
     assert (
         report["before_data_start_removed"],
         report["negative_duration_removed"],
@@ -231,6 +232,56 @@ def test_imputation_uses_only_train_and_does_not_skip_unknown_stations(tmp_path)
     assert imputed["imputed_lon"] == pytest.approx(121.1)
     assert unsupported["imputation_neighbors"] == 0
     assert unsupported["imputed_lat"] is None
+
+
+def test_imputation_weights_by_handovers_and_handles_corridor_geometry(tmp_path):
+    corridor = [
+        (31.186900960404174, 121.50338087109947, 1),
+        (31.215267483243490, 121.50152789717369, 1),
+        (31.199612188887000, 121.49949056399511, 1),
+        (31.178706287708620, 121.50316321147653, 1),
+    ]
+    lat, lon = _spatial_median(corridor)
+    assert 31.186 < lat < 31.201
+    assert 121.499 < lon < 121.504
+
+    config = config_for(tmp_path)
+    config.raw_dir.mkdir()
+    base = datetime(2014, 6, 1, 8)
+    rows = []
+    for index in range(10):
+        t0 = base + timedelta(minutes=index * 5)
+        rows.append(row(t0, t0 + timedelta(seconds=30), 40.0, 130.0, f"u-{index}"))
+        rows.append(
+            row(
+                t0 + timedelta(seconds=40),
+                t0 + timedelta(seconds=60),
+                31.1,
+                121.1,
+                f"u-{index}",
+            )
+        )
+    rows.append(row(base, base + timedelta(seconds=30), 40.0, 130.0, "outlier"))
+    rows.append(
+        row(
+            base + timedelta(seconds=40),
+            base + timedelta(seconds=60),
+            31.9,
+            121.9,
+            "outlier",
+        )
+    )
+    write_excel(config.raw_dir / "data.xlsx", rows)
+
+    run_etl(config)
+    imputed = (
+        pl.read_parquet(config.processed_dir / "stations.parquet")
+        .filter(pl.col("latitude") == 40.0)
+        .row(0, named=True)
+    )
+    assert imputed["imputation_neighbors"] == 2
+    assert imputed["imputed_lat"] == pytest.approx(31.1)
+    assert imputed["imputed_lon"] == pytest.approx(121.1)
 
 
 def test_invalid_input_does_not_write_outputs(tmp_path):

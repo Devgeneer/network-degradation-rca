@@ -42,9 +42,14 @@ logs:
 	$(COMPOSE) logs --tail=100 --follow
 
 setup:
-	UV_PROJECT_ENVIRONMENT=.venv-etl $(UV) sync --frozen --extra test --python 3.12
+	UV_PROJECT_ENVIRONMENT=.venv-etl $(UV) sync --frozen --extra data --extra test --python 3.12
 
 run-local:
+ifneq ($(strip $(ARCHIVE)),)
+	.venv-etl/bin/python scripts/bootstrap.py --archive "$(ARCHIVE)"
+else
+	.venv-etl/bin/python scripts/bootstrap.py --cache-dir .cache/datasets --if-missing
+endif
 	PATH="$(CURDIR)/.venv-etl/bin:$$PATH" .venv-etl/bin/python -m dvc repro
 
 test:
