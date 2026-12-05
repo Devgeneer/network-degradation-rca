@@ -37,9 +37,11 @@ def config_for(tmp_path: Path, expected_files: int = 1) -> ETLConfig:
         report_path=tmp_path / "reports" / "etl_report.json",
         expected_files=expected_files,
         data_start=datetime(2014, 6, 1),
+        data_end=datetime(2014, 12, 1),
         train_end=datetime(2014, 10, 1),
         blackout_start=datetime(2014, 10, 11, 23),
         blackout_end=datetime(2014, 10, 12, 23),
+        right_censor_start=datetime(2014, 11, 30, 21),
         latitude_bounds=(30.0, 32.0),
         longitude_bounds=(120.0, 122.0),
     )
@@ -370,9 +372,11 @@ def test_cli_main_writes_processed_parquets_and_report(
         f"  report_path: {(tmp_path / 'reports' / 'etl_report.json').as_posix()}\n"
         "  expected_files: 1\n"
         "  data_start: '2014-06-01T00:00:00'\n"
+        "  data_end: '2014-12-01T00:00:00'\n"
         "  train_end: '2014-10-01T00:00:00'\n"
         "  blackout_start: '2014-10-11T23:00:00'\n"
         "  blackout_end: '2014-10-12T23:00:00'\n"
+        "  right_censor_start: '2014-11-30T21:00:00'\n"
         "  shanghai_bounds:\n"
         "    latitude: [30.0, 32.0]\n"
         "    longitude: [120.0, 122.0]\n",

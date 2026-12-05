@@ -26,7 +26,7 @@ class SplitsConfig:
     test_end: datetime
     blackout_start: datetime
     blackout_end: datetime
-    right_censor_start: datetime = datetime(2014, 11, 30, 21, 0, 0)
+    right_censor_start: datetime
 
     def __post_init__(self) -> None:
         _validate_naive_datetimes(
@@ -115,12 +115,13 @@ class ETLConfig:
     report_path: Path
     expected_files: int
     data_start: datetime
+    data_end: datetime
     train_end: datetime
     blackout_start: datetime
     blackout_end: datetime
+    right_censor_start: datetime
     latitude_bounds: tuple[float, float]
     longitude_bounds: tuple[float, float]
-    right_censor_start: datetime = datetime(2014, 11, 30, 21, 0, 0)
 
     def __post_init__(self) -> None:
         if self.expected_files <= 0:
@@ -128,16 +129,20 @@ class ETLConfig:
         _validate_naive_datetimes(
             (
                 self.data_start,
+                self.data_end,
                 self.train_end,
                 self.blackout_start,
                 self.blackout_end,
                 self.right_censor_start,
             )
         )
-        if self.data_start >= self.train_end:
-            raise ValueError("data_start должен предшествовать train_end")
-        if self.train_end >= self.right_censor_start:
-            raise ValueError("train_end должен предшествовать right_censor_start")
+        if not (
+            self.data_start < self.train_end <= self.right_censor_start < self.data_end
+        ):
+            raise ValueError(
+                "Границы дат ETL должны удовлетворять "
+                "data_start < train_end <= right_censor_start < data_end"
+            )
         if self.blackout_start >= self.blackout_end:
             raise ValueError("blackout_start должен предшествовать blackout_end")
         for name, bounds, limits in (
@@ -254,7 +259,6 @@ def load_common_config(path: Path = Path("configs/params.yaml")) -> CommonConfig
         raw_seed = values["seed"]
         if isinstance(raw_seed, bool):
             raise TypeError("seed не должен быть bool")
-        raw_censor = raw_splits.get("right_censor_start", "2014-11-30T21:00:00")
         splits = SplitsConfig(
             train_start=datetime.fromisoformat(raw_splits["train_start"]),
             train_end=datetime.fromisoformat(raw_splits["train_end"]),
@@ -262,7 +266,7 @@ def load_common_config(path: Path = Path("configs/params.yaml")) -> CommonConfig
             test_end=datetime.fromisoformat(raw_splits["test_end"]),
             blackout_start=datetime.fromisoformat(raw_splits["blackout_start"]),
             blackout_end=datetime.fromisoformat(raw_splits["blackout_end"]),
-            right_censor_start=datetime.fromisoformat(raw_censor),
+            right_censor_start=datetime.fromisoformat(raw_splits["right_censor_start"]),
         )
         return CommonConfig(
             seed=int(raw_seed),
@@ -282,16 +286,17 @@ def load_config(path: Path) -> ETLConfig:
     values: dict[str, Any] = document["etl"]
     try:
         bounds = values["shanghai_bounds"]
-        raw_censor = values.get("right_censor_start", "2014-11-30T21:00:00")
         return ETLConfig(
             raw_dir=Path(values["raw_dir"]),
             processed_dir=Path(values["processed_dir"]),
             report_path=Path(values["report_path"]),
             expected_files=int(values["expected_files"]),
             data_start=datetime.fromisoformat(values["data_start"]),
+            data_end=datetime.fromisoformat(values["data_end"]),
             train_end=datetime.fromisoformat(values["train_end"]),
             blackout_start=datetime.fromisoformat(values["blackout_start"]),
             blackout_end=datetime.fromisoformat(values["blackout_end"]),
+            right_censor_start=datetime.fromisoformat(values["right_censor_start"]),
             latitude_bounds=(
                 float(bounds["latitude"][0]),
                 float(bounds["latitude"][1]),
@@ -300,7 +305,6 @@ def load_config(path: Path) -> ETLConfig:
                 float(bounds["longitude"][0]),
                 float(bounds["longitude"][1]),
             ),
-            right_censor_start=datetime.fromisoformat(raw_censor),
         )
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise ValueError(f"Некорректная конфигурация ETL в {path}: {exc}") from exc

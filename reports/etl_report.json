@@ -16,6 +16,7 @@
   "raw_rows": 6952921,
   "duplicates_removed": 2055,
   "before_data_start_removed": 1114,
+  "after_data_end_removed": 0,
   "negative_duration_removed": 0,
   "output_rows": 6949752,
   "unknown_station_rows": 715894,

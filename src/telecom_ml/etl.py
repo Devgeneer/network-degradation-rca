@@ -327,8 +327,10 @@ def run_etl(config: ETLConfig) -> dict:
             deduplicated.select(
                 pl.len().alias("rows"),
                 (pl.col("start_time") < config.data_start).sum().alias("before_start"),
+                (pl.col("start_time") >= config.data_end).sum().alias("after_end"),
                 (
                     (pl.col("start_time") >= config.data_start)
+                    & (pl.col("start_time") < config.data_end)
                     & (pl.col("end_time") < pl.col("start_time"))
                 )
                 .sum()
@@ -337,11 +339,17 @@ def run_etl(config: ETLConfig) -> dict:
             .collect(engine="streaming")
             .row(0, named=True)
         )
-        output_rows = counts["rows"] - counts["before_start"] - counts["negative"]
+        output_rows = (
+            counts["rows"]
+            - counts["before_start"]
+            - counts["after_end"]
+            - counts["negative"]
+        )
         if not output_rows:
             raise ValueError("После очистки не осталось сессий")
         cleaned = deduplicated.filter(
             (pl.col("start_time") >= config.data_start)
+            & (pl.col("start_time") < config.data_end)
             & (pl.col("end_time") >= pl.col("start_time"))
         )
 
@@ -417,9 +425,10 @@ def run_etl(config: ETLConfig) -> dict:
                         (pl.col("start_time") >= config.blackout_start)
                         & (pl.col("start_time") < config.blackout_end)
                     ).alias("is_collection_blackout"),
-                    (pl.col("start_time") >= config.right_censor_start).alias(
-                        "is_right_censored_window"
-                    ),
+                    (
+                        (pl.col("start_time") >= config.right_censor_start)
+                        & (pl.col("start_time") < config.data_end)
+                    ).alias("is_right_censored_window"),
                 )
                 .with_columns(
                     pl.min_horizontal(
@@ -478,6 +487,7 @@ def run_etl(config: ETLConfig) -> dict:
             "raw_rows": raw_rows,
             "duplicates_removed": raw_rows - counts["rows"],
             "before_data_start_removed": counts["before_start"],
+            "after_data_end_removed": counts["after_end"],
             "negative_duration_removed": counts["negative"],
             "output_rows": output_rows,
             **quality,

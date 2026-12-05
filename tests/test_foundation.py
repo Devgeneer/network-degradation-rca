@@ -36,6 +36,7 @@ def test_load_common_config_reads_repo_params() -> None:
         test_end=datetime(2014, 12, 1, 0, 0, 0),
         blackout_start=datetime(2014, 10, 11, 23, 0, 0),
         blackout_end=datetime(2014, 10, 12, 23, 0, 0),
+        right_censor_start=datetime(2014, 11, 30, 21, 0, 0),
     )
 
 
@@ -55,6 +56,7 @@ def test_load_common_config_reads_repo_params() -> None:
             "    test_end: '2014-12-01T00:00:00'\n"
             "    blackout_start: '2014-10-11T23:00:00'\n"
             "    blackout_end: '2014-10-12T23:00:00'\n"
+            "    right_censor_start: '2014-11-30T21:00:00'\n"
         ),
         (
             "common:\n"
@@ -68,6 +70,7 @@ def test_load_common_config_reads_repo_params() -> None:
             "    test_end: '2014-12-01T00:00:00'\n"
             "    blackout_start: '2014-10-11T23:00:00'\n"
             "    blackout_end: '2014-10-12T23:00:00'\n"
+            "    right_censor_start: '2014-11-30T21:00:00'\n"
         ),
         (
             "common:\n"
@@ -76,6 +79,20 @@ def test_load_common_config_reads_repo_params() -> None:
             "  reports_dir: reports\n"
             "  splits:\n"
             "    train_start: '2014-06-01T00:00:00+08:00'\n"
+            "    train_end: '2014-10-01T00:00:00'\n"
+            "    val_end: '2014-11-01T00:00:00'\n"
+            "    test_end: '2014-12-01T00:00:00'\n"
+            "    blackout_start: '2014-10-11T23:00:00'\n"
+            "    blackout_end: '2014-10-12T23:00:00'\n"
+            "    right_censor_start: '2014-11-30T21:00:00'\n"
+        ),
+        (
+            "common:\n"
+            "  seed: 42\n"
+            "  artifacts_dir: data/artifacts\n"
+            "  reports_dir: reports\n"
+            "  splits:\n"
+            "    train_start: '2014-06-01T00:00:00'\n"
             "    train_end: '2014-10-01T00:00:00'\n"
             "    val_end: '2014-11-01T00:00:00'\n"
             "    test_end: '2014-12-01T00:00:00'\n"
