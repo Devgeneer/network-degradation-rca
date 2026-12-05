@@ -1,0 +1,18 @@
+stages:
+  etl:
+    cmd: python -m telecom_ml.etl --config configs/params.yaml
+    deps:
+      - data/raw
+      - pyproject.toml
+      - uv.lock
+      - src/telecom_ml/config.py
+      - src/telecom_ml/etl.py
+    params:
+      - configs/params.yaml:
+          - etl
+    outs:
+      - data/processed/sessions.parquet
+      - data/processed/stations.parquet
+    metrics:
+      - reports/etl_report.json:
+          cache: false
