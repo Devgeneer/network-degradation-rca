@@ -22,28 +22,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
 
-      - name: Install Python 3.12
-        run: uv python install 3.12
-
-      - name: Set up environment
-        run: make setup
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run linters and type checks
-        run: make lint
+        run: |
+          ruff check src scripts tests
+          ruff format --check src scripts tests
+          mypy
 
       - name: Run tests
-        run: make test
-
-      - name: Validate docker-compose.yaml syntax
-        env:
-          POSTGRES_PASSWORD: ci
-          AIRFLOW_ADMIN_PASSWORD: ci
-          AIRFLOW_FERNET_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
-          AIRFLOW_WEBSERVER_SECRET_KEY: ci
-        run: docker compose config --quiet
+        run: pytest -q

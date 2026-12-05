@@ -4,7 +4,6 @@ import random
 from datetime import datetime
 from pathlib import Path
 
-import mlflow
 import numpy as np
 import optuna
 import polars as pl
@@ -19,13 +18,7 @@ from telecom_ml.config import (
     set_global_seed,
     split_label_expr,
 )
-from telecom_ml.tracking import (
-    configure_mlflow,
-    create_optuna_study,
-    make_mlflow_optuna_callback,
-    save_and_log_metrics,
-    start_task_run,
-)
+from telecom_ml.tracking import create_optuna_study, save_metrics
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -195,99 +188,32 @@ def test_set_global_seed_is_deterministic() -> None:
         set_global_seed(True)
 
 
-def test_configure_mlflow_defaults_to_local_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_save_metrics_writes_utf8_json_and_rejects_non_finite(
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
-
-    uri = configure_mlflow("telecom-foundation-default")
-
-    assert uri == "sqlite:///.mlflow/mlflow.db"
-    assert (tmp_path / ".mlflow").is_dir()
-
-
-def test_start_task_run_and_save_metrics_log_dvc_tag_and_reject_non_finite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db_path = tmp_path / "mlflow.db"
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{db_path}")
-
-    dvc_lock = tmp_path / "dvc.lock"
-    dvc_lock.write_text(
-        "schema: '2.0'\n"
-        "stages:\n"
-        "  etl:\n"
-        "    outs:\n"
-        "    - path: data/processed/sessions.parquet\n"
-        "      md5: abcdef0123456789abcdef0123456789\n",
-        encoding="utf-8",
-    )
     metrics_path = tmp_path / "reports" / "demo_metrics.json"
-
-    with start_task_run(
-        experiment_name="telecom-foundation-test",
-        run_name="baseline",
-        params={
-            "seed": 42,
-            "model": {"lr": 0.05, "window_start": datetime(2014, 6, 1)},
-            "output": Path("data/artifacts/demo"),
+    normalized = save_metrics(
+        {
+            "val_mae": np.float32(1.25),
+            "n_samples": np.int64(250),
         },
-        tags={"task": "demo"},
-        dvc_lock_path=dvc_lock,
-    ) as active_run:
-        save_and_log_metrics(
-            {
-                "val_mae": np.float32(1.25),
-                "n_samples": np.int64(250),
-            },
-            output_path=metrics_path,
-        )
+        output_path=metrics_path,
+    )
+    assert normalized == {"val_mae": 1.25, "n_samples": 250}
 
-        for bad_value in (math.nan, math.inf, -math.inf):
-            with pytest.raises(ValueError, match="NaN/Inf"):
-                save_and_log_metrics(
-                    {"val_mae": bad_value},
-                    output_path=metrics_path,
-                )
-        with pytest.raises(ValueError, match="bool"):
-            save_and_log_metrics(
-                {"flag": True},
-                output_path=metrics_path,
-            )
+    for bad_value in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="NaN/Inf"):
+            save_metrics({"val_mae": bad_value}, output_path=metrics_path)
+    with pytest.raises(ValueError, match="bool"):
+        save_metrics({"flag": True}, output_path=metrics_path)
 
     raw_text = metrics_path.read_text(encoding="utf-8")
     assert raw_text.endswith("\n")
-    parsed = json.loads(raw_text)
-    assert parsed == {"val_mae": 1.25, "n_samples": 250}
-
-    client = mlflow.MlflowClient()
-    stored_run = client.get_run(active_run.info.run_id)
-    assert stored_run.info.status == "FINISHED"
-    assert stored_run.data.tags["dvc.sessions_md5"] == (
-        "abcdef0123456789abcdef0123456789"
-    )
-    assert stored_run.data.tags["task"] == "demo"
-    assert stored_run.data.params["seed"] == "42"
-    assert stored_run.data.params["model.lr"] == "0.05"
-    assert stored_run.data.params["model.window_start"] == "2014-06-01T00:00:00"
-    assert stored_run.data.params["output"] == "data/artifacts/demo"
-    assert stored_run.data.metrics["val_mae"] == pytest.approx(1.25)
-    assert stored_run.data.metrics["n_samples"] == pytest.approx(250.0)
-    artifacts = [
-        item.path for item in client.list_artifacts(active_run.info.run_id, "reports")
-    ]
-    assert artifacts == ["reports/demo_metrics.json"]
+    assert json.loads(raw_text) == {"val_mae": 1.25, "n_samples": 250}
 
 
-def test_optuna_study_and_nested_mlflow_callback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db_path = tmp_path / "mlflow.db"
+def test_optuna_study_is_seeded_and_persists_to_sqlite(tmp_path: Path) -> None:
     optuna_db = tmp_path / "artifacts" / "optuna.db"
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{db_path}")
 
     def objective(trial: optuna.Trial) -> float:
         x = trial.suggest_float("x", -2.0, 2.0)
@@ -296,23 +222,13 @@ def test_optuna_study_and_nested_mlflow_callback(
             raise optuna.TrialPruned()
         return (x - 0.5) ** 2
 
-    with start_task_run(
-        experiment_name="telecom-optuna-test",
-        run_name="parent-hpo",
-        params={"n_trials": 4},
-        dvc_lock_path=tmp_path / "missing-dvc.lock",
-    ) as parent_run:
-        study = create_optuna_study(
-            study_name="quadratic_hpo",
-            direction="minimize",
-            seed=42,
-            storage_path=optuna_db,
-        )
-        study.optimize(
-            objective,
-            n_trials=4,
-            callbacks=[make_mlflow_optuna_callback(metric_name="val_loss")],
-        )
+    study = create_optuna_study(
+        study_name="quadratic_hpo",
+        direction="minimize",
+        seed=42,
+        storage_path=optuna_db,
+    )
+    study.optimize(objective, n_trials=4)
 
     reloaded = create_optuna_study(
         study_name="quadratic_hpo",
@@ -321,22 +237,3 @@ def test_optuna_study_and_nested_mlflow_callback(
         storage_path=optuna_db,
     )
     assert len(reloaded.trials) == 4
-
-    client = mlflow.MlflowClient()
-    experiment = client.get_experiment_by_name("telecom-optuna-test")
-    assert experiment is not None
-    runs = client.search_runs([experiment.experiment_id])
-    assert len(runs) == 5
-
-    child_runs = [
-        run
-        for run in runs
-        if run.data.tags.get("mlflow.parentRunId") == parent_run.info.run_id
-    ]
-    assert len(child_runs) == 4
-    states = {run.data.tags["trial_state"] for run in child_runs}
-    assert states == {"COMPLETE", "PRUNED"}
-    for child in child_runs:
-        assert "x" in child.data.params
-        assert "val_loss" in child.data.metrics
-        assert client.list_artifacts(child.info.run_id) == []

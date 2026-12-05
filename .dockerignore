@@ -1,8 +1,0 @@
-*
-!pyproject.toml
-!uv.lock
-!src/
-!src/telecom_ml/
-!src/telecom_ml/*.py
-!docker/
-!docker/Dockerfile

@@ -1,13 +1,13 @@
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import mlflow
 import polars as pl
 import pytest
 from openpyxl import Workbook
 
 from telecom_ml.config import ETLConfig
-from telecom_ml.etl import _spatial_median, read_sessions, run_etl, run_tracked_etl
+from telecom_ml.etl import _spatial_median, main, read_sessions, run_etl
 
 HEADERS = (
     "month",
@@ -299,25 +299,34 @@ def test_invalid_input_does_not_write_outputs(tmp_path):
     assert not config.report_path.exists()
 
 
-def test_mlflow_records_quality_metrics_and_artifacts(tmp_path, monkeypatch):
-    config = config_for(tmp_path)
-    config.raw_dir.mkdir()
+def test_cli_main_writes_processed_parquets_and_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
     start = datetime(2014, 6, 1, 10)
-    write_excel(config.raw_dir / "data.xlsx", [row(start, start, 31.0, 121.0, "user")])
+    write_excel(raw_dir / "data.xlsx", [row(start, start, 31.0, 121.0, "user")])
     config_path = tmp_path / "params.yaml"
-    config_path.write_text("etl: {}\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
+    config_path.write_text(
+        "etl:\n"
+        f"  raw_dir: {raw_dir.as_posix()}\n"
+        f"  processed_dir: {(tmp_path / 'processed').as_posix()}\n"
+        f"  report_path: {(tmp_path / 'reports' / 'etl_report.json').as_posix()}\n"
+        "  expected_files: 1\n"
+        "  data_start: '2014-06-01T00:00:00'\n"
+        "  train_end: '2014-10-01T00:00:00'\n"
+        "  blackout_start: '2014-10-11T23:00:00'\n"
+        "  blackout_end: '2014-10-12T23:00:00'\n"
+        "  shanghai_bounds:\n"
+        "    latitude: [30.0, 32.0]\n"
+        "    longitude: [120.0, 122.0]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("sys.argv", ["telecom-etl", "--config", str(config_path)])
 
-    run_tracked_etl(config, config_path)
+    main()
 
-    client = mlflow.MlflowClient()
-    experiment = client.get_experiment_by_name("telecom-etl")
-    assert experiment is not None
-    runs = client.search_runs([experiment.experiment_id])
-    assert len(runs) == 1
-    assert runs[0].info.status == "FINISHED"
-    assert runs[0].data.metrics["output_rows"] == 1
-    assert [
-        item.path for item in client.list_artifacts(runs[0].info.run_id, "reports")
-    ] == ["reports/etl_report.json"]
+    report = json.loads((tmp_path / "reports" / "etl_report.json").read_text("utf-8"))
+    assert report["output_rows"] == 1
+    assert (tmp_path / "processed" / "sessions.parquet").is_file()
+    assert (tmp_path / "processed" / "stations.parquet").is_file()
