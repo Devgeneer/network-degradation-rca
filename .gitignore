@@ -233,6 +233,9 @@ data/processed/*
 data/interim/*
 !data/interim/.gitkeep
 
+data/artifacts/*
+!data/artifacts/.gitkeep
+
 # Model artifacts
 artifacts/*
 !artifacts/.gitkeep

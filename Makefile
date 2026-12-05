@@ -3,7 +3,7 @@ COMPOSE ?= docker compose
 UV ?= uv
 ARCHIVE ?=
 
-.PHONY: help prepare bootstrap up down run status logs setup run-local test
+.PHONY: help prepare bootstrap up down run status logs setup run-local lint format test
 
 help:
 	@printf '%s\n' \
@@ -12,7 +12,8 @@ help:
 	  'make run — запустить весь DVC-пайплайн через Airflow' \
 	  'make status / make logs — состояние и логи сервисов' \
 	  'make down / make up — остановить / запустить без удаления данных' \
-	  'make setup / make run-local / make test — разработка без Docker'
+	  'make setup / make run-local / make test — разработка без Docker' \
+	  'make lint / make format — проверка типов, стиля и автоформатирование кода'
 
 prepare:
 	$(PYTHON) scripts/bootstrap.py --env-only
@@ -42,7 +43,7 @@ logs:
 	$(COMPOSE) logs --tail=100 --follow
 
 setup:
-	UV_PROJECT_ENVIRONMENT=.venv-etl $(UV) sync --frozen --extra data --extra test --python 3.12
+	UV_PROJECT_ENVIRONMENT=.venv-etl $(UV) sync --frozen --extra data --extra test --extra dev --python 3.12
 
 run-local:
 ifneq ($(strip $(ARCHIVE)),)
@@ -51,6 +52,15 @@ else
 	.venv-etl/bin/python scripts/bootstrap.py --cache-dir .cache/datasets --if-missing
 endif
 	PATH="$(CURDIR)/.venv-etl/bin:$$PATH" .venv-etl/bin/python -m dvc repro
+
+lint:
+	.venv-etl/bin/ruff check src scripts tests airflow/dags
+	.venv-etl/bin/ruff format --check src scripts tests airflow/dags
+	.venv-etl/bin/mypy
+
+format:
+	.venv-etl/bin/ruff check --fix src scripts tests airflow/dags
+	.venv-etl/bin/ruff format src scripts tests airflow/dags
 
 test:
 	.venv-etl/bin/python -m pytest -q

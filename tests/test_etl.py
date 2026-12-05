@@ -313,6 +313,7 @@ def test_mlflow_records_quality_metrics_and_artifacts(tmp_path, monkeypatch):
 
     client = mlflow.MlflowClient()
     experiment = client.get_experiment_by_name("telecom-etl")
+    assert experiment is not None
     runs = client.search_runs([experiment.experiment_id])
     assert len(runs) == 1
     assert runs[0].info.status == "FINISHED"

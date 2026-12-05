@@ -3,7 +3,7 @@ FROM apache/airflow:2.10.5-python3.12
 USER root
 COPY --from=ghcr.io/astral-sh/uv:0.11.20 /uv /usr/local/bin/uv
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system safe.directory /opt/airflow/project \
     && mkdir -p /opt/telecom-build /home/airflow/mlflow /home/airflow/datasets \

@@ -1,3 +1,15 @@
+common:
+  seed: 42
+  splits:
+    train_start: "2014-06-01T00:00:00"
+    train_end: "2014-10-01T00:00:00"
+    val_end: "2014-11-01T00:00:00"
+    test_end: "2014-12-01T00:00:00"
+    blackout_start: "2014-10-11T23:00:00"
+    blackout_end: "2014-10-12T23:00:00"
+  artifacts_dir: data/artifacts
+  reports_dir: reports
+
 etl:
   raw_dir: data/raw
   processed_dir: data/processed
