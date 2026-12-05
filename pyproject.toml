@@ -1,0 +1,9 @@
+[tool.ruff]
+target-version = "py313"
+
+[tool.ruff.lint]
+# Notebook exploration intentionally leaves imports and intermediate results unused.
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
