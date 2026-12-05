@@ -36,6 +36,7 @@ def test_load_common_config_reads_repo_params() -> None:
         test_end=datetime(2014, 12, 1, 0, 0, 0),
         blackout_start=datetime(2014, 10, 11, 23, 0, 0),
         blackout_end=datetime(2014, 10, 12, 23, 0, 0),
+        right_censor_start=datetime(2014, 11, 30, 21, 0, 0),
     )
 
 
@@ -55,6 +56,7 @@ def test_load_common_config_reads_repo_params() -> None:
             "    test_end: '2014-12-01T00:00:00'\n"
             "    blackout_start: '2014-10-11T23:00:00'\n"
             "    blackout_end: '2014-10-12T23:00:00'\n"
+            "    right_censor_start: '2014-11-30T21:00:00'\n"
         ),
         (
             "common:\n"
@@ -68,6 +70,7 @@ def test_load_common_config_reads_repo_params() -> None:
             "    test_end: '2014-12-01T00:00:00'\n"
             "    blackout_start: '2014-10-11T23:00:00'\n"
             "    blackout_end: '2014-10-12T23:00:00'\n"
+            "    right_censor_start: '2014-11-30T21:00:00'\n"
         ),
         (
             "common:\n"
@@ -76,6 +79,20 @@ def test_load_common_config_reads_repo_params() -> None:
             "  reports_dir: reports\n"
             "  splits:\n"
             "    train_start: '2014-06-01T00:00:00+08:00'\n"
+            "    train_end: '2014-10-01T00:00:00'\n"
+            "    val_end: '2014-11-01T00:00:00'\n"
+            "    test_end: '2014-12-01T00:00:00'\n"
+            "    blackout_start: '2014-10-11T23:00:00'\n"
+            "    blackout_end: '2014-10-12T23:00:00'\n"
+            "    right_censor_start: '2014-11-30T21:00:00'\n"
+        ),
+        (
+            "common:\n"
+            "  seed: 42\n"
+            "  artifacts_dir: data/artifacts\n"
+            "  reports_dir: reports\n"
+            "  splits:\n"
+            "    train_start: '2014-06-01T00:00:00'\n"
             "    train_end: '2014-10-01T00:00:00'\n"
             "    val_end: '2014-11-01T00:00:00'\n"
             "    test_end: '2014-12-01T00:00:00'\n"
@@ -109,6 +126,8 @@ def test_temporal_splits_and_blackout_mask_are_half_open_and_leak_free() -> None
                 "after_blackout",
                 "val_last",
                 "test_first",
+                "test_uncensored_last",
+                "test_censored_first",
                 "test_last",
                 "after_test",
             ],
@@ -124,6 +143,8 @@ def test_temporal_splits_and_blackout_mask_are_half_open_and_leak_free() -> None
                 datetime(2014, 10, 12, 23, 0, 0),
                 datetime(2014, 10, 31, 23, 59, 59),
                 datetime(2014, 11, 1, 0, 0, 0),
+                datetime(2014, 11, 30, 20, 59, 59),
+                datetime(2014, 11, 30, 21, 0, 0),
                 datetime(2014, 11, 30, 23, 59, 59),
                 datetime(2014, 12, 1, 0, 0, 0),
             ],
@@ -138,6 +159,11 @@ def test_temporal_splits_and_blackout_mask_are_half_open_and_leak_free() -> None
         "row_id"
     ].to_list()
     test_ids = splits.filter_split(frame.lazy(), "test").collect()["row_id"].to_list()
+    test_uncensored_ids = (
+        splits.filter_split(frame.lazy(), "test", exclude_right_censored=True)
+        .collect()["row_id"]
+        .to_list()
+    )
 
     assert train_ids == ["train_first", "train_last"]
     assert val_clean_ids == [
@@ -155,7 +181,13 @@ def test_temporal_splits_and_blackout_mask_are_half_open_and_leak_free() -> None
         "after_blackout",
         "val_last",
     ]
-    assert test_ids == ["test_first", "test_last"]
+    assert test_ids == [
+        "test_first",
+        "test_uncensored_last",
+        "test_censored_first",
+        "test_last",
+    ]
+    assert test_uncensored_ids == ["test_first", "test_uncensored_last"]
     assert set(train_ids).isdisjoint(val_all_ids)
     assert set(val_all_ids).isdisjoint(test_ids)
     assert set(train_ids).isdisjoint(test_ids)

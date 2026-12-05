@@ -26,6 +26,7 @@ class SplitsConfig:
     test_end: datetime
     blackout_start: datetime
     blackout_end: datetime
+    right_censor_start: datetime
 
     def __post_init__(self) -> None:
         _validate_naive_datetimes(
@@ -36,6 +37,7 @@ class SplitsConfig:
                 self.test_end,
                 self.blackout_start,
                 self.blackout_end,
+                self.right_censor_start,
             )
         )
         if not (self.train_start < self.train_end < self.val_end < self.test_end):
@@ -45,6 +47,11 @@ class SplitsConfig:
             )
         if self.blackout_start >= self.blackout_end:
             raise ValueError("blackout_start должен предшествовать blackout_end")
+        if not (self.val_end <= self.right_censor_start < self.test_end):
+            raise ValueError(
+                "right_censor_start должен лежать внутри тестового сплита: "
+                "val_end <= right_censor_start < test_end"
+            )
 
     def train_expr(self, time_col: str = "start_time") -> pl.Expr:
         return make_train_mask(self, time_col)
@@ -54,14 +61,21 @@ class SplitsConfig:
     ) -> pl.Expr:
         return make_val_mask(self, time_col, exclude_blackout=exclude_blackout)
 
-    def test_expr(self, time_col: str = "start_time") -> pl.Expr:
-        return make_test_mask(self, time_col)
+    def test_expr(
+        self, time_col: str = "start_time", *, exclude_right_censored: bool = False
+    ) -> pl.Expr:
+        return make_test_mask(
+            self, time_col, exclude_right_censored=exclude_right_censored
+        )
 
     def blackout_expr(self, time_col: str = "start_time") -> pl.Expr:
         return make_blackout_mask(self, time_col)
 
     def not_blackout_expr(self, time_col: str = "start_time") -> pl.Expr:
         return make_not_blackout_mask(self, time_col)
+
+    def right_censored_expr(self, time_col: str = "start_time") -> pl.Expr:
+        return make_right_censored_mask(self, time_col)
 
     def filter_split[FrameT: (pl.DataFrame, pl.LazyFrame)](
         self,
@@ -70,6 +84,7 @@ class SplitsConfig:
         time_col: str = "start_time",
         *,
         exclude_blackout: bool = True,
+        exclude_right_censored: bool = False,
     ) -> FrameT:
         return filter_split(
             frame,
@@ -77,6 +92,7 @@ class SplitsConfig:
             split,
             time_col=time_col,
             exclude_blackout=exclude_blackout,
+            exclude_right_censored=exclude_right_censored,
         )
 
 
@@ -99,9 +115,11 @@ class ETLConfig:
     report_path: Path
     expected_files: int
     data_start: datetime
+    data_end: datetime
     train_end: datetime
     blackout_start: datetime
     blackout_end: datetime
+    right_censor_start: datetime
     latitude_bounds: tuple[float, float]
     longitude_bounds: tuple[float, float]
 
@@ -111,13 +129,20 @@ class ETLConfig:
         _validate_naive_datetimes(
             (
                 self.data_start,
+                self.data_end,
                 self.train_end,
                 self.blackout_start,
                 self.blackout_end,
+                self.right_censor_start,
             )
         )
-        if self.data_start >= self.train_end:
-            raise ValueError("data_start должен предшествовать train_end")
+        if not (
+            self.data_start < self.train_end <= self.right_censor_start < self.data_end
+        ):
+            raise ValueError(
+                "Границы дат ETL должны удовлетворять "
+                "data_start < train_end <= right_censor_start < data_end"
+            )
         if self.blackout_start >= self.blackout_end:
             raise ValueError("blackout_start должен предшествовать blackout_end")
         for name, bounds, limits in (
@@ -157,9 +182,22 @@ def make_val_mask(
     return mask
 
 
-def make_test_mask(splits: SplitsConfig, time_col: str = "start_time") -> pl.Expr:
+def make_right_censored_mask(
+    splits: SplitsConfig, time_col: str = "start_time"
+) -> pl.Expr:
     col = pl.col(time_col)
-    return (col >= splits.val_end) & (col < splits.test_end)
+    return (col >= splits.right_censor_start) & (col < splits.test_end)
+
+
+def make_test_mask(
+    splits: SplitsConfig,
+    time_col: str = "start_time",
+    *,
+    exclude_right_censored: bool = False,
+) -> pl.Expr:
+    col = pl.col(time_col)
+    end_bound = splits.right_censor_start if exclude_right_censored else splits.test_end
+    return (col >= splits.val_end) & (col < end_bound)
 
 
 def split_label_expr(splits: SplitsConfig, time_col: str = "start_time") -> pl.Expr:
@@ -181,6 +219,7 @@ def filter_split[FrameT: (pl.DataFrame, pl.LazyFrame)](
     time_col: str = "start_time",
     *,
     exclude_blackout: bool = True,
+    exclude_right_censored: bool = False,
 ) -> FrameT:
     if split == "train":
         return frame.filter(make_train_mask(splits, time_col))
@@ -189,7 +228,11 @@ def filter_split[FrameT: (pl.DataFrame, pl.LazyFrame)](
             make_val_mask(splits, time_col, exclude_blackout=exclude_blackout)
         )
     if split == "test":
-        return frame.filter(make_test_mask(splits, time_col))
+        return frame.filter(
+            make_test_mask(
+                splits, time_col, exclude_right_censored=exclude_right_censored
+            )
+        )
     raise ValueError(
         f"Неизвестный сплит {split!r}: ожидается 'train', 'val' или 'test'"
     )
@@ -223,6 +266,7 @@ def load_common_config(path: Path = Path("configs/params.yaml")) -> CommonConfig
             test_end=datetime.fromisoformat(raw_splits["test_end"]),
             blackout_start=datetime.fromisoformat(raw_splits["blackout_start"]),
             blackout_end=datetime.fromisoformat(raw_splits["blackout_end"]),
+            right_censor_start=datetime.fromisoformat(raw_splits["right_censor_start"]),
         )
         return CommonConfig(
             seed=int(raw_seed),
@@ -248,9 +292,11 @@ def load_config(path: Path) -> ETLConfig:
             report_path=Path(values["report_path"]),
             expected_files=int(values["expected_files"]),
             data_start=datetime.fromisoformat(values["data_start"]),
+            data_end=datetime.fromisoformat(values["data_end"]),
             train_end=datetime.fromisoformat(values["train_end"]),
             blackout_start=datetime.fromisoformat(values["blackout_start"]),
             blackout_end=datetime.fromisoformat(values["blackout_end"]),
+            right_censor_start=datetime.fromisoformat(values["right_censor_start"]),
             latitude_bounds=(
                 float(bounds["latitude"][0]),
                 float(bounds["latitude"][1]),

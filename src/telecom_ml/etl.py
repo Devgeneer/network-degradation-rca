@@ -327,8 +327,10 @@ def run_etl(config: ETLConfig) -> dict:
             deduplicated.select(
                 pl.len().alias("rows"),
                 (pl.col("start_time") < config.data_start).sum().alias("before_start"),
+                (pl.col("start_time") >= config.data_end).sum().alias("after_end"),
                 (
                     (pl.col("start_time") >= config.data_start)
+                    & (pl.col("start_time") < config.data_end)
                     & (pl.col("end_time") < pl.col("start_time"))
                 )
                 .sum()
@@ -337,11 +339,17 @@ def run_etl(config: ETLConfig) -> dict:
             .collect(engine="streaming")
             .row(0, named=True)
         )
-        output_rows = counts["rows"] - counts["before_start"] - counts["negative"]
+        output_rows = (
+            counts["rows"]
+            - counts["before_start"]
+            - counts["after_end"]
+            - counts["negative"]
+        )
         if not output_rows:
             raise ValueError("После очистки не осталось сессий")
         cleaned = deduplicated.filter(
             (pl.col("start_time") >= config.data_start)
+            & (pl.col("start_time") < config.data_end)
             & (pl.col("end_time") >= pl.col("start_time"))
         )
 
@@ -369,7 +377,30 @@ def run_etl(config: ETLConfig) -> dict:
             + pl.col("start_time").dt.minute().cast(pl.Int32) * 60
             + pl.col("start_time").dt.second().cast(pl.Int32)
         )
-        seconds_to_rollover = (23 * 3600 - seconds_in_day + 86400) % 86400
+        raw_to_07h = (7 * 3600 - seconds_in_day + 86400) % 86400
+        raw_to_23h = (23 * 3600 - seconds_in_day + 86400) % 86400
+        sec_to_07h_expr = (
+            pl.when(raw_to_07h == 0)
+            .then(pl.lit(86400, dtype=pl.Int32))
+            .otherwise(raw_to_07h)
+            .cast(pl.Int32)
+        )
+        sec_to_23h_expr = (
+            pl.when(raw_to_23h == 0)
+            .then(pl.lit(86400, dtype=pl.Int32))
+            .otherwise(raw_to_23h)
+            .cast(pl.Int32)
+        )
+        simultaneous_start_expr = (
+            (
+                (pl.col("user_id") == pl.col("user_id").shift(1))
+                & (pl.col("start_time") == pl.col("start_time").shift(1))
+            )
+            | (
+                (pl.col("user_id") == pl.col("user_id").shift(-1))
+                & (pl.col("start_time") == pl.col("start_time").shift(-1))
+            )
+        ).fill_null(False)
         boundaries = _user_partition_boundaries(cleaned, output_rows)
         sorted_paths = []
         LOGGER.info("Сортировка и сохранение %d сессий", output_rows)
@@ -388,16 +419,26 @@ def run_etl(config: ETLConfig) -> dict:
                     (pl.col("end_time") - pl.col("start_time"))
                     .dt.total_seconds()
                     .alias("duration_sec"),
-                    pl.when(seconds_to_rollover == 0)
-                    .then(86400)
-                    .otherwise(seconds_to_rollover)
-                    .alias("sec_to_23h_rollover"),
+                    sec_to_07h_expr.alias("sec_to_07h_rollover"),
+                    sec_to_23h_expr.alias("sec_to_23h_rollover"),
                     (
                         (pl.col("start_time") >= config.blackout_start)
                         & (pl.col("start_time") < config.blackout_end)
                     ).alias("is_collection_blackout"),
+                    (
+                        (pl.col("start_time") >= config.right_censor_start)
+                        & (pl.col("start_time") < config.data_end)
+                    ).alias("is_right_censored_window"),
                 )
-                .with_columns((pl.col("duration_sec") >= 10795).alias("is_capped_3h"))
+                .with_columns(
+                    pl.min_horizontal(
+                        "sec_to_07h_rollover", "sec_to_23h_rollover"
+                    ).alias("sec_to_tariff_rollover"),
+                    pl.col("duration_sec")
+                    .is_between(10795, 10805)
+                    .alias("is_capped_3h"),
+                    (pl.col("duration_sec") > 10805).alias("is_over_3h"),
+                )
                 .sort(
                     "user_id",
                     "start_time",
@@ -409,6 +450,7 @@ def run_etl(config: ETLConfig) -> dict:
                     "latitude",
                     "longitude",
                 )
+                .with_columns(simultaneous_start_expr.alias("is_simultaneous_start"))
             )
             sorted_path = work_path / f"sorted-{index:04}.parquet"
             sessions.sink_parquet(sorted_path, compression="zstd", engine="streaming")
@@ -430,7 +472,12 @@ def run_etl(config: ETLConfig) -> dict:
                 .alias("invalid_shanghai_rows"),
                 (pl.col("duration_sec") == 0).sum().alias("zero_duration_rows"),
                 pl.col("is_capped_3h").sum().alias("capped_duration_rows"),
+                pl.col("is_over_3h").sum().alias("over_3h_duration_rows"),
+                pl.col("is_simultaneous_start").sum().alias("simultaneous_start_rows"),
                 pl.col("is_collection_blackout").sum().alias("blackout_rows"),
+                pl.col("is_right_censored_window")
+                .sum()
+                .alias("right_censored_window_rows"),
             )
             .collect(engine="streaming")
             .row(0, named=True)
@@ -440,6 +487,7 @@ def run_etl(config: ETLConfig) -> dict:
             "raw_rows": raw_rows,
             "duplicates_removed": raw_rows - counts["rows"],
             "before_data_start_removed": counts["before_start"],
+            "after_data_end_removed": counts["after_end"],
             "negative_duration_removed": counts["negative"],
             "output_rows": output_rows,
             **quality,

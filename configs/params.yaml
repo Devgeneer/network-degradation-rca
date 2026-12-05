@@ -7,6 +7,7 @@ common:
     test_end: "2014-12-01T00:00:00"
     blackout_start: "2014-10-11T23:00:00"
     blackout_end: "2014-10-12T23:00:00"
+    right_censor_start: "2014-11-30T21:00:00"
   artifacts_dir: data/artifacts
   reports_dir: reports
 
@@ -16,9 +17,11 @@ etl:
   report_path: reports/etl_report.json
   expected_files: 12
   data_start: "2014-06-01T00:00:00"
+  data_end: "2014-12-01T00:00:00"
   train_end: "2014-10-01T00:00:00"
   blackout_start: "2014-10-11T23:00:00"
   blackout_end: "2014-10-12T23:00:00"
+  right_censor_start: "2014-11-30T21:00:00"
   shanghai_bounds:
     latitude: [30.6666666667, 31.8833333333]
     longitude: [120.85, 122.2]
