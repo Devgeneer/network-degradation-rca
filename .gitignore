@@ -239,12 +239,9 @@ data/artifacts/*
 # Model artifacts
 artifacts/*
 !artifacts/.gitkeep
-.mlflow/
-mlruns/
 
 # Virtual environment
 .venv/
-.venv-*/
 
 # Jupyter
 .ipynb_checkpoints/
@@ -252,7 +249,6 @@ mlruns/
 # Secrets
 .env
 .env.*
-!.env.example
 
 # IDE
 .vscode/

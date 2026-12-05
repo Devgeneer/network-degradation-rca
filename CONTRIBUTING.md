@@ -1,20 +1,22 @@
 # Правила разработки и командной работы
 
-Этот документ задаёт единые соглашения для параллельной разработки всех 5 ML-задач и дашборда без Git-конфликтов и утечек данных.
+Этот документ задаёт единые соглашения для совместной работы над проектом в общем виртуальном окружении `.venv` (`requirements.txt`) без конфликтов в Git и утечек данных.
 
-## 1. Изоляция задач без Git-конфликтов
+## 1. Единое окружение и изоляция задач
 
-Каждая задача (`<task>`, например `session_duration`, `next_station`, `tower_load`, `clustering`, `anomalies`, `downtime`) работает в изолированных путях:
+Все участники (и исследовательские ноутбуки в `notebooks/`, и модули в `src/telecom_ml/`) используют одно виртуальное окружение `.venv`, установленное через `pip install -r requirements.txt` (включая локальный пакет `-e .`). Не добавляйте новые зависимости без согласования и обновления `requirements.txt`.
+
+Каждая задача (`<task>`, например `eda`, `session_duration`, `next_station`, `tower_load`, `clustering`, `anomalies`, `downtime`) хранит свои файлы в отдельных путях, чтобы параллельные PR не конфликтовали:
 
 | Артефакт / слой | Путь в репозитории | Хранение |
 |---|---|---|
-| Код задачи | `src/telecom_ml/tasks/<task>.py` | Git |
+| Код задачи | `src/telecom_ml/tasks/<task>.py` (`python -m telecom_ml.tasks.<task>`) | Git |
 | Конфиг задачи | отдельная секция `<task>:` в `configs/params.yaml` | Git |
-| Веса моделей, БД `Optuna`, витрины | `data/artifacts/<task>/` | `.gitignore` / DVC |
-| Финальные метрики | `reports/<task>_metrics.json` | Git (`cache: false` в `dvc.yaml`) |
+| Модели, БД `Optuna`, витрины для дашборда | `data/artifacts/<task>/` | `.gitignore` |
+| Финальные метрики | `reports/<task>_metrics.json` | Git |
 | Иллюстрации и графики | `reports/figures/<task>/` | Git |
 
-Общие зависимости уже зафиксированы в `pyproject.toml` и `uv.lock`. Не добавляйте дублирующие пакеты без согласования и пересборки `uv.lock` через `uv lock`.
+Ориентир по ресурсам: выполнение одной задачи не должно превышать **~5–10 минут и 6 ГБ RAM** на обычном ноутбуке, чтобы каждый участник и проверяющий могли воспроизвести результаты локально.
 
 ## 2. Правила ML и защита от утечек (Zero Data Leakage)
 
@@ -45,45 +47,40 @@
    - `station_id == -1` — маркер неизвестной станции (`UNKNOWN`), а **не физическая вышка**.
    - Разрывайте цепочки переходов $s_t \to s_{t+1}$, если между сессиями встретился `station_id == -1` (не склеивайте $s_{t-1} \to s_{t+1}$ через неизвестный сегмент).
    - Исключайте `station_id == -1` из расчёта загруженности вышек, пространственных карт и детекции периодов тишины/простоев.
-   - Для географических расстояний проверяйте `is_valid_shanghai_coord` (либо используйте импутированные на `Train` координаты из `stations.parquet`).
+   - Для географических расстояний и карт учитывайте `is_valid_shanghai_coord` (для 33 станций с ошибочными координатами вне Шанхая в `stations.parquet` уже рассчитаны оценки `imputed_lat`, `imputed_lon`).
 
-4. **Воспроизводимость и трекинг (`MLflow` + `Optuna`):**
-   - Фиксируйте `seed = 42` вызовом `set_global_seed(common.seed)` в начале каждой стадии.
-   - Логируйте параметры, DVC-хэш данных, вложенные `Optuna` trials и финальные JSON-метрики (без `NaN`/`Inf`) через `telecom_ml.tracking`:
+4. **Воспроизводимость метрик и `Optuna` (`telecom_ml.tracking`):**
+   - Фиксируйте `seed = 42` вызовом `set_global_seed(common.seed)`.
+   - Сохраняйте финальные JSON-метрики (с проверкой отсутствия `NaN`/`Inf`) через `save_metrics()` и создавайте воспроизводимые исследования `Optuna` через `create_optuna_study()`:
      ```python
      from pathlib import Path
-     from telecom_ml.tracking import (
-         create_optuna_study,
-         make_mlflow_optuna_callback,
-         save_and_log_metrics,
-         start_task_run,
-     )
+     from telecom_ml.tracking import create_optuna_study, save_metrics
 
-     with start_task_run("telecom-session-duration", run_name="lgbm-hpo", params={"seed": 42}):
-         study = create_optuna_study(
-             study_name="session_duration_lgbm",
-             direction="minimize",
-             seed=42,
-             storage_path=Path("data/artifacts/session_duration/optuna.db"),
-         )
-         study.optimize(objective, n_trials=30, callbacks=[make_mlflow_optuna_callback()])
-         save_and_log_metrics(
-             {"val_mae": study.best_value},
-             Path("reports/session_duration_metrics.json"),
-         )
+     study = create_optuna_study(
+         study_name="session_duration_lgbm",
+         direction="minimize",
+         seed=42,
+         storage_path=Path("data/artifacts/session_duration/optuna.db"),
+     )
+     study.optimize(objective, n_trials=30)
+     save_metrics(
+         {"val_mae": study.best_value},
+         Path("reports/session_duration_metrics.json"),
+     )
      ```
 
 ## 3. Стиль кода, проверки и оформление PR
 
-- **Версия языка:** Python `3.12`. Для публичных функций, датаклассов конфигураций и интерфейсов модулей обязательны аннотации типов.
+- **Версия языка:** Python `3.12+`. Для публичных функций, датаклассов конфигураций и интерфейсов модулей обязательны аннотации типов.
 - **Инструменты качества:** `ruff` (линтер и форматтер), `mypy` (проверка типов), `pytest` (автотесты).
 - **Обязательные проверки перед открытием PR:**
   ```bash
-  make format   # автоформатирование и исправление импортов
-  make lint     # ruff check + ruff format --check + mypy
-  make test     # запуск unit-тестов pytest
+  ruff check --fix src scripts tests
+  ruff format src scripts tests
+  mypy
+  pytest -q
   ```
 - **Оформление PR и ограничения:**
   - Заголовки, описания Pull Request и документацию пишем **на русском языке**.
-  - Исследовательские ноутбуки коллег в `notebooks/` и корневой `requirements.txt` **не изменяем**.
-  - Секреты (`.env`), локальные базы (`.mlflow/`, `mlruns/`) и тяжёлые бинарные данные не добавляются в Git.
+  - Исследовательские ноутбуки коллег в `notebooks/` не ломаем.
+  - Секреты (`.env`), кэш загрузки (`.cache/`) и тяжёлые бинарные данные не добавляются в Git (видео для защиты выкладывается на внешний сервис со ссылкой в `README.md`).

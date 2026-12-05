@@ -2,7 +2,6 @@ import argparse
 import json
 import logging
 import math
-import os
 import shutil
 import tempfile
 from datetime import datetime
@@ -457,42 +456,12 @@ def run_etl(config: ETLConfig) -> dict:
     return report
 
 
-def run_tracked_etl(config: ETLConfig, config_path: Path) -> dict:
-    import mlflow
-
-    tracking_uri = os.environ.get("MLFLOW_TRACKING_URI")
-    if not tracking_uri:
-        Path(".mlflow").mkdir(exist_ok=True)
-        tracking_uri = "sqlite:///.mlflow/mlflow.db"
-    mlflow.set_tracking_uri(tracking_uri)
-    mlflow.set_experiment("telecom-etl")
-    with mlflow.start_run(run_name="etl"):
-        mlflow.log_params(
-            {
-                "expected_files": config.expected_files,
-                "data_start": config.data_start.isoformat(),
-                "train_end": config.train_end.isoformat(),
-                "blackout_start": config.blackout_start.isoformat(),
-                "blackout_end": config.blackout_end.isoformat(),
-                "latitude_bounds": str(config.latitude_bounds),
-                "longitude_bounds": str(config.longitude_bounds),
-            }
-        )
-        report = run_etl(config)
-        mlflow.log_metrics(
-            {name: value for name, value in report.items() if isinstance(value, int)}
-        )
-        mlflow.log_artifact(str(config_path), artifact_path="config")
-        mlflow.log_artifact(str(config.report_path), artifact_path="reports")
-        return report
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Подготовка сессий мобильной сети")
     parser.add_argument("--config", type=Path, default=Path("configs/params.yaml"))
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    run_tracked_etl(load_config(args.config), args.config)
+    run_etl(load_config(args.config))
 
 
 if __name__ == "__main__":
