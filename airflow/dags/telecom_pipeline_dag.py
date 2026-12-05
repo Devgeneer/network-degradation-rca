@@ -18,6 +18,7 @@ with DAG(
         bash_command=(
             "set -euo pipefail && "
             "cd /opt/airflow/project && "
+            "export PYTHONPATH=/opt/airflow/project/src && "
             "export PATH=/home/airflow/telecom-venv/bin:$PATH && "
             "dvc repro"
         ),

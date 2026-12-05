@@ -77,6 +77,35 @@ def test_linux_desktop_and_rootless_map_to_container_root(
     assert "AIRFLOW_UID=0\n" in (tmp_path / ".env").read_text()
 
 
+def test_linux_docker_info_timeout_falls_back_cleanly(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap.sys, "platform", "linux")
+    monkeypatch.setattr(bootstrap.os, "getuid", lambda: 1000)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setattr(bootstrap, "is_wsl", lambda: False)
+
+    def run_with_info_timeout(cmd, **kwargs):
+        if cmd[:2] == ["docker", "info"]:
+            raise bootstrap.subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return bootstrap.subprocess.CompletedProcess(
+            cmd, 0, stdout="desktop-linux\n", stderr=""
+        )
+
+    monkeypatch.setattr(bootstrap.subprocess, "run", run_with_info_timeout)
+    bootstrap.prepare_env(tmp_path)
+    assert "AIRFLOW_UID=0\n" in (tmp_path / ".env").read_text()
+
+    (tmp_path / ".env").unlink()
+    monkeypatch.setattr(
+        bootstrap.subprocess,
+        "run",
+        lambda cmd, **kwargs: (_ for _ in ()).throw(
+            bootstrap.subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+        ),
+    )
+    bootstrap.prepare_env(tmp_path)
+    assert "AIRFLOW_UID=1000\n" in (tmp_path / ".env").read_text()
+
+
 def test_linux_root_cannot_create_root_owned_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap.sys, "platform", "linux")
     monkeypatch.setattr(bootstrap.os, "getuid", lambda: 0)

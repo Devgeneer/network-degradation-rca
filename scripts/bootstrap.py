@@ -53,7 +53,9 @@ def linux_airflow_uid() -> str:
         )
     except OSError:
         return str(uid)
-    if info.returncode == 0:
+    except subprocess.TimeoutExpired:
+        info = None
+    if info is not None and info.returncode == 0:
         os_name, _, security = info.stdout.strip().lower().partition("|")
         if "name=rootless" in security or "name=userns" in security:
             return "0"
@@ -68,13 +70,14 @@ def linux_airflow_uid() -> str:
             timeout=5,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return str(uid)
-    if context.returncode == 0 and context.stdout.strip() in {
-        "desktop-linux",
-        "rootless",
-    }:
-        return "0"
+    if context.returncode == 0:
+        context_name = context.stdout.strip()
+        if context_name == "rootless" or (
+            context_name == "desktop-linux" and not is_wsl()
+        ):
+            return "0"
     return str(uid)
 
 
