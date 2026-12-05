@@ -1,0 +1,57 @@
+schema: '2.0'
+stages:
+  etl:
+    cmd: python -m telecom_ml.etl --config configs/params.yaml
+    deps:
+    - path: data/raw
+      hash: md5
+      md5: 422eed22c043512dd1c689fdaeb8663b.dir
+      size: 247282212
+      nfiles: 13
+    - path: pyproject.toml
+      hash: md5
+      md5: 354eb221ef7263f0975ebc33d66ffb5f
+      size: 628
+    - path: src/telecom_ml/config.py
+      hash: md5
+      md5: 61b8e515531760857fae2a1ed27ed1a9
+      size: 2992
+    - path: src/telecom_ml/etl.py
+      hash: md5
+      md5: 37bf0773948b90b5ddbaf6c708a41af8
+      size: 19886
+    - path: uv.lock
+      hash: md5
+      md5: ad7790caa849b30dece70ac708bb4268
+      size: 745748
+    params:
+      configs/params.yaml:
+        etl:
+          raw_dir: data/raw
+          processed_dir: data/processed
+          report_path: reports/etl_report.json
+          expected_files: 12
+          data_start: '2014-06-01T00:00:00'
+          train_end: '2014-10-01T00:00:00'
+          blackout_start: '2014-10-11T23:00:00'
+          blackout_end: '2014-10-12T23:00:00'
+          shanghai_bounds:
+            latitude:
+            - 30.6666666667
+            - 31.8833333333
+            longitude:
+            - 120.85
+            - 122.2
+    outs:
+    - path: data/processed/sessions.parquet
+      hash: md5
+      md5: 7c664f13fc6fd24ec0a5031dccd268c5
+      size: 127095310
+    - path: data/processed/stations.parquet
+      hash: md5
+      md5: 539b9ea2ee20aceaa6b086bf67edc2ae
+      size: 51553
+    - path: reports/etl_report.json
+      hash: md5
+      md5: 0eb23576350c7481dae1ec5e95fc6139
+      size: 842

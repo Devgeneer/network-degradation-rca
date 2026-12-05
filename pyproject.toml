@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "telecom-ml"
+version = "0.1.0"
+description = "Обработка данных о сессиях мобильной сети"
+requires-python = ">=3.12"
+dependencies = [
+    "dvc==3.67.1",
+    "fastexcel==0.22.0",
+    "mlflow==3.18.0",
+    "polars==1.44.2",
+    "PyYAML==6.0.3",
+]
+
+[project.optional-dependencies]
+test = [
+    "openpyxl==3.1.5",
+    "pytest==8.3.5",
+]
+
+[project.scripts]
+telecom-etl = "telecom_ml.etl:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,45 @@
+PYTHON ?= python3
+COMPOSE ?= docker compose
+UV ?= uv
+ARCHIVE ?=
+
+.PHONY: help prepare bootstrap up down run status logs setup run-local test
+
+help:
+	@printf '%s\n' \
+	  'make bootstrap ARCHIVE="/path/dataset.zip" — подготовить данные и запустить сервисы' \
+	  'make run — запустить весь DVC-пайплайн через Airflow' \
+	  'make status / make logs — состояние и логи сервисов' \
+	  'make down / make up — остановить / запустить без удаления данных' \
+	  'make setup / make run-local / make test — разработка без Docker'
+
+prepare:
+	$(PYTHON) scripts/bootstrap.py $(if $(ARCHIVE),--archive "$(ARCHIVE)",)
+
+bootstrap: prepare
+	$(MAKE) up
+
+up:
+	$(COMPOSE) up --build --detach --wait --wait-timeout 300
+
+down:
+	$(COMPOSE) down
+
+run:
+	$(COMPOSE) exec -T airflow-scheduler airflow dags trigger telecom_pipeline
+
+status:
+	$(COMPOSE) ps
+	$(COMPOSE) exec -T airflow-scheduler airflow dags list-runs -d telecom_pipeline
+
+logs:
+	$(COMPOSE) logs --tail=100 --follow
+
+setup:
+	UV_PROJECT_ENVIRONMENT=.venv-etl $(UV) sync --frozen --extra test --python 3.12
+
+run-local:
+	PATH="$(CURDIR)/.venv-etl/bin:$$PATH" .venv-etl/bin/python -m dvc repro
+
+test:
+	.venv-etl/bin/python -m pytest -q

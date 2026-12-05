@@ -1,0 +1,15 @@
+FROM apache/airflow:2.10.5-python3.12
+
+USER root
+COPY --from=ghcr.io/astral-sh/uv:0.11.20 /uv /usr/local/bin/uv
+RUN mkdir -p /opt/telecom-build /home/airflow/mlflow \
+    && chown -R airflow:root /opt/telecom-build /home/airflow/mlflow
+
+USER airflow
+COPY --chown=airflow:root pyproject.toml /opt/telecom-build/pyproject.toml
+COPY --chown=airflow:root uv.lock /opt/telecom-build/uv.lock
+COPY --chown=airflow:root src /opt/telecom-build/src
+WORKDIR /opt/telecom-build
+RUN UV_PROJECT_ENVIRONMENT=/home/airflow/telecom-venv UV_PYTHON_DOWNLOADS=never \
+    uv sync --frozen --no-dev --python 3.12 --no-cache
+WORKDIR /opt/airflow
