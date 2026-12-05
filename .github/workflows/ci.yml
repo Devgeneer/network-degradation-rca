@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Set up environment
+        run: make setup
+
+      - name: Run linters and type checks
+        run: make lint
+
+      - name: Run tests
+        run: make test
+
+      - name: Validate docker-compose.yaml syntax
+        env:
+          POSTGRES_PASSWORD: ci
+          AIRFLOW_ADMIN_PASSWORD: ci
+          AIRFLOW_FERNET_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
+          AIRFLOW_WEBSERVER_SECRET_KEY: ci
+        run: docker compose config --quiet

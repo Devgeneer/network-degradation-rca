@@ -5,3 +5,8 @@
 Thumbs.db
 ~$*
 .cache/
+.mlflow/
+mlruns/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/

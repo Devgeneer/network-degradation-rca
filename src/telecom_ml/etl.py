@@ -193,6 +193,7 @@ def infer_station_coordinates(
                 neighbors["latitude"].to_list(),
                 neighbors["longitude"].to_list(),
                 neighbors["handovers"].to_list(),
+                strict=True,
             )
         )
         latitude, longitude = _spatial_median(points)

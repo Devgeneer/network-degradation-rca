@@ -141,8 +141,11 @@ make bootstrap ARCHIVE="/полный/путь/Shanghai-Telcome-Six-Months-DataS
 
 ## Разработка
 
-Код — `src/telecom_ml/`, параметры — `configs/params.yaml`, стадии —
-`dvc.yaml`. Добавляйте `cmd`, `deps`, `params`, `outs`, связывая стадии
+Код — `src/telecom_ml/` (задачи — `src/telecom_ml/tasks/<task>.py`), параметры —
+`configs/params.yaml`, стадии — `dvc.yaml`. Правила изоляции задач, единого
+временного сплита без утечек, трекинга `MLflow` + `Optuna` и оформления PR
+описаны в [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Добавляйте `cmd`, `deps`, `params`, `outs`, связывая стадии
 зависимостями на выходные файлы. `make run` выполняет **весь** DVC-граф;
 новые стадии подхватываются без изменения DAG.
 Для MLflow используйте `MLFLOW_TRACKING_URI`, уже заданный в контейнере.
@@ -153,6 +156,8 @@ make bootstrap ARCHIVE="/полный/путь/Shanghai-Telcome-Six-Months-DataS
 
 ```bash
 make setup       # создать отдельное окружение .venv-etl
+make lint        # проверить стиль кода (ruff) и типы (mypy)
+make format      # отформатировать код через ruff
 make test        # запустить тесты
 make run-local   # при необходимости скачать данные в .cache/datasets и выполнить DVC-пайплайн
 ```
