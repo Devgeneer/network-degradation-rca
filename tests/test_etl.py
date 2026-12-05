@@ -68,6 +68,30 @@ def test_etl_cleaning_station_ids_and_flags(tmp_path):
         normal,
         row(start, start - timedelta(seconds=1), 31.0, 121.0, "negative"),
         row(start, start + timedelta(seconds=10795), 31.0, 121.0, "capped"),
+        row(start, start + timedelta(seconds=20000), 31.0, 121.0, "over3h"),
+        row(
+            datetime(2014, 6, 2, 6, 59, 59),
+            datetime(2014, 6, 2, 7, 0, 5),
+            31.0,
+            121.0,
+            "m1",
+        ),
+        row(
+            datetime(2014, 6, 2, 7, 0, 0),
+            datetime(2014, 6, 2, 7, 1, 0),
+            31.0,
+            121.0,
+            "m2",
+        ),
+        row(start, start + timedelta(seconds=15), 31.0, 121.0, "simul"),
+        row(start, start + timedelta(seconds=120), 31.0, 121.0, "simul"),
+        row(
+            datetime(2014, 11, 30, 21, 30),
+            datetime(2014, 11, 30, 21, 45),
+            31.0,
+            121.0,
+            "tail",
+        ),
         row(
             datetime(2014, 10, 11, 23),
             datetime(2014, 10, 11, 23, 0, 5),
@@ -99,16 +123,20 @@ def test_etl_cleaning_station_ids_and_flags(tmp_path):
     sessions = pl.read_parquet(config.processed_dir / "sessions.parquet")
     stations = pl.read_parquet(config.processed_dir / "stations.parquet")
 
-    assert (report["raw_rows"], report["duplicates_removed"]) == (11, 2)
+    assert (report["raw_rows"], report["duplicates_removed"]) == (17, 2)
     assert (
         report["before_data_start_removed"],
         report["negative_duration_removed"],
     ) == (1, 1)
-    assert report["output_rows"] == 7
+    assert report["output_rows"] == 13
     assert report["unknown_station_rows"] == 1
     assert report["invalid_shanghai_stations"] == 1
     assert report["zero_duration_rows"] == 1
+    assert report["capped_duration_rows"] == 1
+    assert report["over_3h_duration_rows"] == 1
+    assert report["simultaneous_start_rows"] == 2
     assert report["blackout_rows"] == 2
+    assert report["right_censored_window_rows"] == 1
     assert sessions.select("user_id", "start_time", "end_time").equals(
         sessions.select("user_id", "start_time", "end_time").sort(
             "user_id", "start_time", "end_time"
@@ -119,11 +147,39 @@ def test_etl_cleaning_station_ids_and_flags(tmp_path):
         sessions.filter(pl.col("user_id") == "0001")["source_file"].item() == "a.xlsx"
     )
     assert sessions.filter(pl.col("user_id") == "capped")["is_capped_3h"].item()
+    assert not sessions.filter(pl.col("user_id") == "capped")["is_over_3h"].item()
+    assert not sessions.filter(pl.col("user_id") == "over3h")["is_capped_3h"].item()
+    assert sessions.filter(pl.col("user_id") == "over3h")["is_over_3h"].item()
+    assert sessions.filter(pl.col("user_id") == "simul")[
+        "is_simultaneous_start"
+    ].to_list() == [True, True]
+    assert not sessions.filter(pl.col("user_id") == "0001")[
+        "is_simultaneous_start"
+    ].item()
+    assert sessions.filter(pl.col("user_id") == "m1")["sec_to_07h_rollover"].item() == 1
+    assert (
+        sessions.filter(pl.col("user_id") == "m1")["sec_to_tariff_rollover"].item() == 1
+    )
+    assert (
+        sessions.filter(pl.col("user_id") == "m2")["sec_to_07h_rollover"].item()
+        == 86400
+    )
+    assert (
+        sessions.filter(pl.col("user_id") == "m2")["sec_to_tariff_rollover"].item()
+        == 57600
+    )
     assert sessions.filter(pl.col("user_id") == "b2")["sec_to_23h_rollover"].item() == 1
     assert (
         sessions.filter(pl.col("user_id") == "b3")["sec_to_23h_rollover"].item()
         == 86400
     )
+    assert (
+        sessions.filter(pl.col("user_id") == "b3")["sec_to_tariff_rollover"].item()
+        == 28800
+    )
+    assert sessions.filter(pl.col("user_id") == "tail")[
+        "is_right_censored_window"
+    ].item()
     assert not sessions.filter(pl.col("user_id") == "b3")[
         "is_collection_blackout"
     ].item()
