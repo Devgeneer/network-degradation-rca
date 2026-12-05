@@ -1,0 +1,6 @@
+*.py text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+Makefile text eol=lf
+docker/Dockerfile text eol=lf

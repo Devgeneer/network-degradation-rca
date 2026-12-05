@@ -3,11 +3,58 @@ ML Engineer — Predictive Network Degradation &amp; Root Cause
 
 ## Первый запуск
 
-**Что установить:** [Docker Desktop](https://www.docker.com/products/docker-desktop/)
-(после установки открыть), Git, Python 3.10+ и `make`.
-На Linux вместо Docker Desktop можно использовать Docker Engine с Compose v2;
-на Windows команды выполняйте в WSL2.
+**macOS / Linux:** нужны Git, Python 3.10+, `make` и запущенный
+[Docker Desktop](https://www.docker.com/products/docker-desktop/)
+или Docker Engine с Compose v2.
+**Windows:** сначала выполните настройку WSL2 ниже. Команды `make` в обычном
+PowerShell / CMD не поддерживаются — запускайте их в терминале Ubuntu.
 Airflow, DVC, MLflow и зависимости проекта установятся автоматически в Docker.
+
+<details>
+<summary><strong>Windows: настройка один раз перед первым запуском</strong></summary>
+
+1. В PowerShell **от имени администратора** установите Ubuntu в WSL:
+
+   ```powershell
+   wsl --install -d Ubuntu
+   wsl --update
+   ```
+
+   Перезагрузите компьютер, если Windows попросит. Откройте **Ubuntu** из меню
+   «Пуск» и создайте обычного Linux-пользователя. В PowerShell проверьте
+   `wsl -l -v`: у Ubuntu должна быть версия `2`. Если указана `1`, выполните
+   `wsl --set-version Ubuntu 2`.
+
+2. Установите и откройте
+   [Docker Desktop для Windows](https://docs.docker.com/desktop/setup/install/windows-install/).
+   В Settings → General выберите **Use WSL 2 based engine**, а в
+   Settings → Resources → WSL Integration включите **Ubuntu** и нажмите
+   Apply. Нужен режим **Linux containers**, не Windows containers.
+   Не устанавливайте отдельный Docker Engine внутри Ubuntu.
+
+3. Дальше — **только в терминале Ubuntu**:
+
+   ```bash
+   sudo apt-get update
+   sudo apt-get install -y git make python3
+   docker info
+   docker compose version
+   mkdir -p ~/projects
+   cd ~/projects
+   ```
+
+   Если `docker info` выдаёт ошибку, проверьте, что Docker Desktop запущен,
+   а интеграция с Ubuntu включена. Клонируйте проект в `~/projects`,
+   **не в `/mnt/c/...`, OneDrive или папку Windows**.
+   Остальные команды, включая `make bootstrap`, запускайте без `sudo`.
+   Интерфейсы Airflow и MLflow открываются в обычном браузере Windows.
+
+Официальные инструкции:
+[установка WSL](https://learn.microsoft.com/en-us/windows/wsl/install),
+[интеграция Docker с WSL2](https://docs.docker.com/desktop/features/wsl/).
+WSL должен соответствовать актуальным требованиям Docker Desktop.
+
+</details>
 
 **1. Скачайте проект:**
 
@@ -16,21 +63,22 @@ git clone https://github.com/Devgeneer/network-degradation-rca.git
 cd network-degradation-rca
 ```
 
-**2. Скачайте [архив с данными](https://drive.google.com/file/d/1TWD3QDBrsn90zxbDom94BF4fR-NOp0Pi/view).**
-Распаковывать вручную не нужно.
-
-**3. Запустите окружение и пайплайн:**
+**2. Запустите окружение и пайплайн:**
 
 ```bash
-make bootstrap ARCHIVE="/полный/путь/Shanghai-Telcome-Six-Months-DataSet.zip"
+make bootstrap
 make run
 ```
 
-Замените путь в кавычках на путь к скачанному архиву. Первая команда проверит
-архив, распакует данные, создаст настройки и запустит сервисы; первая сборка
-может занять несколько минут. Вторая команда поставит пайплайн в очередь.
+Первая команда сама скачает
+[архив из Google Drive](https://drive.google.com/file/d/1TWD3QDBrsn90zxbDom94BF4fR-NOp0Pi/view),
+проверит SHA-256, распакует данные, создаст настройки и запустит сервисы.
+Первый запуск требует интернета и может занять несколько минут.
+ZIP сохраняется в Docker volume `dataset-cache`: повторный bootstrap
+проверяет кэш и использует его без повторного скачивания.
+Вторая команда поставит пайплайн в очередь.
 
-**4. Откройте интерфейсы:**
+**3. Откройте интерфейсы:**
 
 | Адрес | Что смотреть |
 |---|---|
@@ -58,9 +106,9 @@ make status   # посмотреть состояние
 make down     # выключить окружение, сохранив данные
 ```
 
-Данные, пароли, история Airflow и эксперименты MLflow сохраняются после
+Данные, кэш архива, пароли, история Airflow и эксперименты MLflow сохраняются после
 `make down`. **Не используйте `docker compose down -v`: эта команда удалит
-тома с историей и артефактами.**
+тома с кэшем, историей и артефактами.**
 Если код, параметры и данные не изменились, DVC пропустит пересчёт — это
 нормально, новый эксперимент MLflow в таком случае не создаётся.
 
@@ -70,14 +118,24 @@ make down     # выключить окружение, сохранив данн
 |---|---|
 | Docker недоступен | Откройте Docker Desktop и дождитесь его запуска |
 | Порт уже занят | В `.env` поменяйте `AIRFLOW_PORT=18080` или `MLFLOW_PORT=15001`, затем `make up`; открывайте новый порт |
-| Архив не найден | Проверьте полный путь после `ARCHIVE=`; оставьте кавычки |
-| Ошибка SHA-256 | Скачайте исходный ZIP по ссылке выше заново |
+| Google Drive недоступен или ограничил скачивания | Повторите `make bootstrap` позже либо скачайте ZIP браузером и укажите `ARCHIVE`, как показано ниже |
+| Ошибка SHA-256 | Неверный скачанный ZIP не попадает в кэш; повторите bootstrap. Повреждённый кэш автоматически скачивается заново |
+| `make: command not found` в Windows | Выполняйте команды в Ubuntu WSL2; установите `make` по инструкции выше |
+| Ошибка доступа к файлам в WSL | Работайте из `~/projects` обычным пользователем, без `sudo`; `AIRFLOW_UID` в `.env` должен совпадать с `id -u` |
 | Сервис не стал готов или DAG завершился ошибкой | `make logs` для сервисов; в Airflow откройте запуск → задачу `dvc_repro` → Logs |
 | Процесс завершился с кодом 137 | Проверьте доступную память Docker и другие контейнеры; увеличьте выделенную Docker память |
 
 Повторный `make bootstrap` не меняет существующий `.env` и не перезаписывает
-изменённые XLSX. Если данные уже распакованы, допускается запуск без `ARCHIVE`,
-но содержимое файлов тогда не сверяется с архивом.
+изменённые XLSX. Для использования уже скачанного ZIP без обращения к Google
+Drive остаётся альтернативная команда:
+
+```bash
+make bootstrap ARCHIVE="/полный/путь/Shanghai-Telcome-Six-Months-DataSet.zip"
+```
+
+В WSL путь к файлу из Windows выглядит как `/mnt/c/Users/имя/Downloads/архив.zip`,
+не `C:\Users\...`. Проект при этом оставьте в `~/projects`.
+Режим `ARCHIVE` читает локальный ZIP и не копирует его в Docker-кэш.
 Окружение предназначено для локальной работы, интерфейсы доступны только
 на localhost. Настройка GitHub Actions — отдельная задача.
 
@@ -145,7 +203,8 @@ SHA-256 архива:
 ### Постоянное хранение в Docker Compose
 
 Каталог репозитория монтируется в контейнеры, поэтому данные, результаты,
-отчёты и DVC-кэш остаются на хосте. Именованные volumes `airflow-db`,
+отчёты и DVC-кэш остаются на хосте. Volume `dataset-cache` содержит проверенный
+исходный ZIP. Именованные volumes `airflow-db`,
 `airflow-logs` и `mlflow-data` сохраняют metadata Airflow, логи и базу с
 артефактами MLflow при перезапуске и обычном `docker compose down`. Не
 используйте `docker compose down -v`, если эти данные нужно сохранить.

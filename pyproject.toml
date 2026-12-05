@@ -16,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+data = [
+    "gdown==5.2.0",
+]
 test = [
     "openpyxl==3.1.5",
     "pytest==8.3.5",

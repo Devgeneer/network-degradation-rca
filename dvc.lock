@@ -10,8 +10,8 @@ stages:
       nfiles: 13
     - path: pyproject.toml
       hash: md5
-      md5: 354eb221ef7263f0975ebc33d66ffb5f
-      size: 628
+      md5: c6239553724dbfec022682d596647879
+      size: 659
     - path: src/telecom_ml/config.py
       hash: md5
       md5: 61b8e515531760857fae2a1ed27ed1a9
@@ -22,8 +22,8 @@ stages:
       size: 19886
     - path: uv.lock
       hash: md5
-      md5: ad7790caa849b30dece70ac708bb4268
-      size: 745748
+      md5: 1b5e611047ed54e7f4acd956c8fbed4a
+      size: 748957
     params:
       configs/params.yaml:
         etl:
@@ -45,8 +45,8 @@ stages:
     outs:
     - path: data/processed/sessions.parquet
       hash: md5
-      md5: 7c664f13fc6fd24ec0a5031dccd268c5
-      size: 127095310
+      md5: 6f9a81707aa8a19af61af07e7a00cbe6
+      size: 129881489
     - path: data/processed/stations.parquet
       hash: md5
       md5: 539b9ea2ee20aceaa6b086bf67edc2ae

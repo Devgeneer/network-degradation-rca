@@ -7,14 +7,20 @@ ARCHIVE ?=
 
 help:
 	@printf '%s\n' \
-	  'make bootstrap ARCHIVE="/path/dataset.zip" — подготовить данные и запустить сервисы' \
+	  'make bootstrap — скачать данные в кэш и запустить сервисы' \
+	  'make bootstrap ARCHIVE="/path/dataset.zip" — использовать локальный архив' \
 	  'make run — запустить весь DVC-пайплайн через Airflow' \
 	  'make status / make logs — состояние и логи сервисов' \
 	  'make down / make up — остановить / запустить без удаления данных' \
 	  'make setup / make run-local / make test — разработка без Docker'
 
 prepare:
-	$(PYTHON) scripts/bootstrap.py $(if $(ARCHIVE),--archive "$(ARCHIVE)",)
+	$(PYTHON) scripts/bootstrap.py --env-only
+ifneq ($(strip $(ARCHIVE)),)
+	$(PYTHON) scripts/bootstrap.py --archive "$(ARCHIVE)"
+else
+	$(COMPOSE) run --build --rm --no-deps dataset
+endif
 
 bootstrap: prepare
 	$(MAKE) up

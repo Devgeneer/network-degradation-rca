@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import shutil
 import zipfile
 from pathlib import Path
 
@@ -32,6 +33,21 @@ def test_env_is_private_and_existing_settings_are_preserved(tmp_path):
     env.write_bytes(original + b"AIRFLOW_PORT=18080\n")
     bootstrap.prepare_env(tmp_path)
     assert env.read_bytes() == original + b"AIRFLOW_PORT=18080\n"
+
+
+def test_linux_and_wsl_use_host_uid_for_bind_mounts(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap.sys, "platform", "linux")
+    monkeypatch.setattr(bootstrap.os, "getuid", lambda: 1000)
+    bootstrap.prepare_env(tmp_path)
+    assert "AIRFLOW_UID=1000\n" in (tmp_path / ".env").read_text()
+
+
+def test_linux_root_cannot_create_root_owned_environment(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap.sys, "platform", "linux")
+    monkeypatch.setattr(bootstrap.os, "getuid", lambda: 0)
+    with pytest.raises(ValueError, match="без sudo"):
+        bootstrap.prepare_env(tmp_path)
+    assert not (tmp_path / ".env").exists()
 
 
 def test_archive_extraction_is_repeatable_and_preserves_modified_files(
@@ -74,3 +90,60 @@ def test_unexpected_archive_paths_are_rejected(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="состав ZIP"):
         bootstrap.prepare_data(tmp_path, archive)
     assert not (tmp_path / "data" / "escaped.xlsx").exists()
+
+
+def test_download_is_cached_and_restores_data_without_network(tmp_path, monkeypatch):
+    source = archive_for(tmp_path, monkeypatch)
+    downloads = []
+
+    def download(destination):
+        downloads.append(destination)
+        shutil.copyfile(source, destination)
+
+    monkeypatch.setattr(bootstrap, "download_archive", download)
+    cache = tmp_path / "cache"
+    archive = bootstrap.cached_archive(cache)
+    bootstrap.prepare_data(tmp_path, archive)
+    missing = tmp_path / "data" / "raw" / sorted(bootstrap.EXPECTED_FILES)[0]
+    missing.unlink()
+    bootstrap.prepare_data(tmp_path, bootstrap.cached_archive(cache))
+    assert missing.exists()
+    assert len(downloads) == 1
+    assert list(cache.iterdir()) == [archive]
+
+
+@pytest.mark.parametrize("failure", ["checksum", "interrupted"])
+def test_incomplete_or_invalid_download_is_not_cached(tmp_path, monkeypatch, failure):
+    def download(destination):
+        destination.write_bytes(b"partial download")
+        if failure == "interrupted":
+            raise OSError("network interrupted")
+
+    monkeypatch.setattr(bootstrap, "download_archive", download)
+    cache = tmp_path / "cache"
+    error = OSError if failure == "interrupted" else ValueError
+    with pytest.raises(error):
+        bootstrap.cached_archive(cache)
+    assert list(cache.iterdir()) == []
+
+
+def test_corrupt_cache_is_replaced_only_after_verified_download(tmp_path, monkeypatch):
+    source = archive_for(tmp_path, monkeypatch)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    archive = cache / bootstrap.ARCHIVE_NAME
+    archive.write_bytes(b"corrupt")
+    monkeypatch.setattr(
+        bootstrap,
+        "download_archive",
+        lambda destination: destination.write_bytes(b"bad"),
+    )
+    with pytest.raises(ValueError, match="SHA-256"):
+        bootstrap.cached_archive(cache)
+    assert archive.read_bytes() == b"corrupt"
+    monkeypatch.setattr(
+        bootstrap,
+        "download_archive",
+        lambda destination: shutil.copyfile(source, destination),
+    )
+    assert bootstrap.cached_archive(cache).read_bytes() == source.read_bytes()

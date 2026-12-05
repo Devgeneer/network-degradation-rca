@@ -12,6 +12,8 @@ import zipfile
 from pathlib import Path
 
 ARCHIVE_SHA256 = "2befb86ce82bb5fc4ec17c95c5db3ff5e3cc563b11f06f81ac7c6adbd7d90edb"
+ARCHIVE_URL = "https://drive.google.com/file/d/1TWD3QDBrsn90zxbDom94BF4fR-NOp0Pi/view"
+ARCHIVE_NAME = "Shanghai-Telcome-Six-Months-DataSet.zip"
 EXPECTED_FILES = {
     f"data_{month}.{start}~{month}.{end}.xlsx"
     for month in range(6, 12)
@@ -49,6 +51,45 @@ def digest(file) -> str:
     for chunk in iter(lambda: file.read(1024 * 1024), b""):
         result.update(chunk)
     return result.hexdigest()
+
+
+def download_archive(destination: Path) -> None:
+    import gdown
+
+    result = gdown.download(
+        url=ARCHIVE_URL,
+        output=str(destination),
+        fuzzy=True,
+        quiet=False,
+        use_cookies=False,
+    )
+    if result is None:
+        raise RuntimeError(
+            "Не удалось скачать архив из Google Drive. "
+            "Повторите make bootstrap или укажите ARCHIVE с локальным ZIP."
+        )
+
+
+def cached_archive(cache_dir: Path) -> Path:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    archive = cache_dir / ARCHIVE_NAME
+    if archive.exists():
+        with archive.open("rb") as file:
+            if digest(file) == ARCHIVE_SHA256:
+                print("Используется проверенный ZIP из кэша; скачивание не требуется.")
+                return archive
+        print("SHA-256 кэша не совпадает: скачиваем исходный архив заново.")
+    with tempfile.TemporaryDirectory(prefix=".download-", dir=cache_dir) as tmp:
+        temporary = Path(tmp) / ARCHIVE_NAME
+        print("Скачивание датасета из Google Drive...")
+        download_archive(temporary)
+        with temporary.open("rb") as file:
+            if digest(file) != ARCHIVE_SHA256:
+                raise ValueError(
+                    "SHA-256 скачанного архива не совпадает; кэш не обновлён."
+                )
+        temporary.replace(archive)
+    return archive
 
 
 def prepare_data(root: Path, archive: Path | None) -> None:
@@ -96,13 +137,21 @@ def prepare_data(root: Path, archive: Path | None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--archive", type=Path)
+    mode.add_argument("--cache-dir", type=Path)
+    mode.add_argument("--env-only", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     try:
-        prepare_data(root, args.archive)
-        prepare_env(root)
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        if args.env_only:
+            prepare_env(root)
+        elif args.cache_dir is not None:
+            prepare_data(root, cached_archive(args.cache_dir))
+        else:
+            prepare_data(root, args.archive)
+            prepare_env(root)
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"Bootstrap: {exc}\n")
 
 
