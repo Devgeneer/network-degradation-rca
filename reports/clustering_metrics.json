@@ -1,0 +1,19 @@
+{
+  "n_train_users": 9481,
+  "n_active_clustered_users": 6287,
+  "n_episodic_users": 3194,
+  "pca_components": 8,
+  "pca_explained_variance": 0.909134,
+  "selected_k": 6,
+  "silhouette": 0.145202,
+  "davies_bouldin": 1.713558,
+  "calinski_harabasz": 1006.99,
+  "train_split_ari": 0.355925,
+  "val_ari": 0.313013,
+  "test_ari": 0.283814,
+  "val_paired_users": 4176,
+  "test_paired_users": 4431,
+  "volume_quartile_nmi": 0.120515,
+  "min_cluster_share": 0.034516,
+  "max_cluster_share": 0.278829
+}
