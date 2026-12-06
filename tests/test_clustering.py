@@ -1,19 +1,29 @@
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 import pytest
+from hdbscan import HDBSCAN
+from sklearn.cluster import KMeans
+from sklearn.datasets import make_blobs
+from sklearn.exceptions import ConvergenceWarning
 
 from telecom_ml.config import SplitsConfig
 from telecom_ml.tasks.clustering import (
     DENSITY_NOISE_CLUSTER_ID,
     EPISODIC_CLUSTER_ID,
+    Candidate,
     ClusteringConfig,
     _canonicalize_labels,
     _make_centroid_predictor,
+    _make_density_predictor,
+    _paired_stability,
+    _score_candidate,
     assign_segment_names,
     build_tower_dominant_clusters,
+    evaluate_candidates,
     extract_user_features,
     load_clustering_config,
     run_clustering,
@@ -105,6 +115,8 @@ def test_extract_features_edge_cases_and_imputed_coords() -> None:
     assert unk_row["unique_stations"] == 0
     assert unk_row["primary_station_id"] == -1
     assert unk_row["unknown_station_share"] == pytest.approx(1.0)
+    assert unk_row["stations_per_active_day"] == 0.0
+    assert broken_row["stations_per_active_day"] == 3.0
 
 
 def test_behavioral_features_are_volume_deconfounded() -> None:
@@ -149,9 +161,101 @@ def test_behavioral_features_are_volume_deconfounded() -> None:
         "evening_share",
         "weekend_share",
         "sessions_per_active_day",
+        "stations_per_active_day",
         "median_duration_sec",
     ):
         assert short[invariant_col] == pytest.approx(long[invariant_col], rel=1e-6)
+    assert short["stations_per_active_day"] == 2.0
+
+
+@pytest.mark.parametrize("occupied", [1, 2])
+def test_collapsed_candidates_use_actual_cluster_count(occupied: int) -> None:
+    config = load_clustering_config(REPO_ROOT / "configs" / "params.yaml")
+    matrix = np.repeat(np.arange(occupied, dtype=float), 20).reshape(-1, 1)
+    with pytest.warns(ConvergenceWarning):
+        model = KMeans(n_clusters=4, n_init=1, random_state=42).fit(matrix)
+    row = _score_candidate(
+        Candidate("kmeans_k4", "KMeans", model.labels_, model.predict),
+        matrix,
+        np.ones(len(matrix)),
+        matrix,
+        matrix,
+        config,
+    )
+    assert row["n_clusters"] == occupied
+    assert not row["is_eligible"]
+    if occupied == 1:
+        assert row["silhouette"] is None
+        assert row["selection_score"] is None
+
+
+def test_candidate_selection_rejects_all_ineligible_partitions() -> None:
+    config = replace(
+        load_clustering_config(REPO_ROOT / "configs" / "params.yaml"),
+        candidate_k=(4,),
+        hdbscan_min_cluster_sizes=(8,),
+    )
+    matrix = np.concatenate([np.zeros((95, 2)), np.ones((5, 2))])
+    with (
+        pytest.warns(ConvergenceWarning),
+        pytest.raises(ValueError, match="Нет допустимых кандидатов"),
+    ):
+        evaluate_candidates(matrix, np.ones(100), matrix, matrix, config, seed=42)
+
+
+def test_density_prediction_preserves_noise_and_reports_paired_coverage() -> None:
+    points, _ = make_blobs(
+        n_samples=160,
+        centers=[[-5, -5], [-5, 5], [5, -5], [5, 5]],
+        cluster_std=0.15,
+        random_state=42,
+    )
+    outliers = np.array([[100.0, 100.0], [-100.0, -100.0], [100.0, -100.0]])
+    model = HDBSCAN(min_cluster_size=15, min_samples=5, prediction_data=True).fit(
+        np.vstack([points, outliers])
+    )
+    predict = _make_density_predictor(model)
+    assert (model.labels_[-3:] == -1).all()
+    assert (predict(outliers) == -1).all()
+    assert (predict(outliers * 2) == -1).all()
+    np.testing.assert_array_equal(predict(points), model.labels_[:-3])
+
+    baseline = predict(points[:20])
+    later = np.concatenate([baseline[:10], predict(np.tile(outliers[0], (10, 1)))])
+    stability = _paired_stability(baseline, later)
+    assert stability.ari == 1.0
+    assert stability.clustered_users == 10
+    assert stability.paired_users == 20
+    assert stability.coverage == 0.5
+    noise = _paired_stability(predict(outliers), predict(outliers * 2))
+    assert noise.ari == 0.0
+    assert noise.coverage == 0.0
+    config = replace(
+        load_clustering_config(REPO_ROOT / "configs" / "params.yaml"),
+        candidate_k=(4,),
+        hdbscan_min_cluster_sizes=(15,),
+    )
+    train = np.vstack([points, outliers])
+    comparison, _ = evaluate_candidates(
+        train,
+        np.ones(len(train)),
+        points[:20],
+        np.vstack([points[:10], np.tile(outliers[0], (10, 1))]),
+        config,
+        seed=42,
+    )
+    density_row = comparison.filter(pl.col("family") == "HDBSCAN").row(0, named=True)
+    assert density_row["train_split_coverage"] == 0.5
+    assert density_row["train_split_clustered_users"] == 10
+
+
+def test_density_prediction_with_no_clusters_returns_only_noise() -> None:
+    points = np.zeros((20, 2))
+    model = HDBSCAN(min_cluster_size=10, prediction_data=True).fit(points)
+    assert (model.labels_ == -1).all()
+    predict = _make_density_predictor(model)
+    assert (predict(points) == -1).all()
+    assert predict(np.empty((0, 2))).size == 0
 
 
 def test_run_clustering_is_deterministic_and_saves_all_artifacts(
@@ -264,6 +368,8 @@ def test_run_clustering_is_deterministic_and_saves_all_artifacts(
     assert m1["n_episodic_users"] == 4
     assert m1["val_ari"] > 0.8
     assert m1["test_ari"] > 0.8
+    assert m1["val_coverage"] == m1["test_coverage"] == 1.0
+    assert m1["val_clustered_users"] == m1["val_paired_users"] == 48
     assert (
         uc1.filter(pl.col("user_id").str.starts_with("episodic_"))[
             "cluster_id"

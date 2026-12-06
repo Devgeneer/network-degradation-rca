@@ -12,7 +12,8 @@ from typing import Any
 import numpy as np
 import polars as pl
 import yaml
-from sklearn.cluster import HDBSCAN, AgglomerativeClustering, KMeans
+from hdbscan import HDBSCAN, approximate_predict
+from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import (
     adjusted_rand_score,
@@ -293,6 +294,21 @@ def extract_user_features(
         & pl.col("eff_lat").is_not_null()
         & pl.col("eff_lon").is_not_null()
     )
+    daily_stations = (
+        enriched.group_by("user_id", "day")
+        .agg(
+            pl.col("station_id")
+            .filter(
+                (pl.col("station_id") >= 0)
+                & pl.col("eff_lat").is_not_null()
+                & pl.col("eff_lon").is_not_null()
+            )
+            .n_unique()
+            .alias("stations_per_active_day")
+        )
+        .group_by("user_id")
+        .agg(pl.col("stations_per_active_day").mean())
+    )
     st_counts = known.group_by("user_id", "station_id", "eff_lat", "eff_lon").len()
     st_totals = st_counts.group_by("user_id").agg(
         pl.col("len").sum().alias("valid_geo_sessions"),
@@ -411,13 +427,10 @@ def extract_user_features(
         base.join(spatial, on="user_id", how="left")
         .join(rog, on="user_id", how="left")
         .join(transitions, on="user_id", how="left")
+        .join(daily_stations, on="user_id", how="left")
         .with_columns(
             pl.col("unique_stations").fill_null(0).cast(pl.UInt32),
             pl.col("primary_station_id").fill_null(-1).cast(pl.Int32),
-            (
-                pl.col("unique_stations").fill_null(0).cast(pl.Float64)
-                / pl.col("active_days").cast(pl.Float64)
-            ).alias("stations_per_active_day"),
             pl.col("top1_station_share").fill_null(1.0),
             pl.col("top2_station_share").fill_null(1.0),
             pl.col("norm_station_entropy").fill_null(0.0),
@@ -469,13 +482,6 @@ def _nearest_centroid_predict(matrix: np.ndarray, centroids: np.ndarray) -> np.n
     return np.asarray(np.argmin(dists, axis=1), dtype=np.int32)
 
 
-def _make_estimator_predictor(estimator: Any) -> Callable[[np.ndarray], np.ndarray]:
-    def _predict(matrix: np.ndarray) -> np.ndarray:
-        return np.asarray(estimator.predict(matrix), dtype=np.int32)
-
-    return _predict
-
-
 def _make_centroid_predictor(
     centroids: np.ndarray,
     label_ids: np.ndarray | None = None,
@@ -489,8 +495,41 @@ def _make_centroid_predictor(
     return _predict
 
 
-def _zero_predictor(matrix: np.ndarray) -> np.ndarray:
-    return np.zeros(len(matrix), dtype=np.int32)
+def _make_density_predictor(model: HDBSCAN) -> Callable[[np.ndarray], np.ndarray]:
+    def predict(matrix: np.ndarray) -> np.ndarray:
+        if not len(matrix) or not np.any(model.labels_ >= 0):
+            return np.full(len(matrix), -1, dtype=np.int32)
+        labels, _ = approximate_predict(model, matrix)
+        return np.asarray(labels, dtype=np.int32)
+
+    return predict
+
+
+@dataclass(frozen=True)
+class Stability:
+    ari: float
+    paired_users: int
+    clustered_users: int
+
+    @property
+    def coverage(self) -> float:
+        return self.clustered_users / self.paired_users if self.paired_users else 0.0
+
+
+def _paired_stability(labels_a: np.ndarray, labels_b: np.ndarray) -> Stability:
+    if len(labels_a) != len(labels_b):
+        raise ValueError("Для ARI нужны метки одних и тех же пользователей")
+    clustered = (labels_a >= 0) & (labels_b >= 0)
+    a, b = labels_a[clustered], labels_b[clustered]
+    if len(a) < 2 or len(np.unique(a)) < 2 or len(np.unique(b)) < 2:
+        LOGGER.warning(
+            "ARI неинформативен: %d пар без шума, менее двух групп; записан 0",
+            len(a),
+        )
+        ari = 0.0
+    else:
+        ari = float(adjusted_rand_score(a, b))
+    return Stability(ari, len(labels_a), len(a))
 
 
 def _volume_quartile_nmi(n_sessions: np.ndarray, labels: np.ndarray) -> float:
@@ -645,6 +684,15 @@ def assign_segment_names(
     return result
 
 
+@dataclass(frozen=True)
+class Candidate:
+    name: str
+    family: str
+    labels: np.ndarray
+    predict: Callable[[np.ndarray], np.ndarray]
+    bic: float | None = None
+
+
 def evaluate_candidates(
     x_train: np.ndarray,
     n_sessions_train: np.ndarray,
@@ -652,222 +700,170 @@ def evaluate_candidates(
     x_h2: np.ndarray,
     config: ClusteringConfig,
     seed: int,
-) -> tuple[pl.DataFrame, dict[str, Any]]:
+) -> tuple[pl.DataFrame, Candidate]:
     records: list[dict[str, Any]] = []
-    fitted_models: dict[str, dict[str, Any]] = {}
+    candidates: dict[str, Candidate] = {}
     n_samples = len(x_train)
+
+    def record(candidate: Candidate) -> None:
+        records.append(
+            _score_candidate(candidate, x_train, n_sessions_train, x_h1, x_h2, config)
+        )
+        candidates[candidate.name] = candidate
 
     for k in config.candidate_k:
         if k >= n_samples:
             continue
-        # 1. K-Means
-        km = KMeans(n_clusters=k, n_init=30, random_state=seed).fit(x_train)
-        km_labels = np.asarray(km.labels_, dtype=np.int32)
-        km_h1 = (
-            np.asarray(km.predict(x_h1), dtype=np.int32) if len(x_h1) else np.array([])
-        )
-        km_h2 = (
-            np.asarray(km.predict(x_h2), dtype=np.int32) if len(x_h2) else np.array([])
-        )
-        _record_candidate(
-            records,
-            fitted_models,
-            name=f"kmeans_k{k}",
-            family="KMeans",
-            n_clusters=k,
-            x_train=x_train,
-            labels=km_labels,
-            n_sessions_train=n_sessions_train,
-            pred_h1=km_h1,
-            pred_h2=km_h2,
-            predictor=_make_estimator_predictor(km),
-            config=config,
-            extra_bic=None,
-        )
+        for prefix, model in (
+            ("kmeans", KMeans(n_clusters=k, n_init=30, random_state=seed)),
+            (
+                "gmm",
+                GaussianMixture(
+                    n_components=k, covariance_type="full", n_init=5, random_state=seed
+                ),
+            ),
+        ):
+            labels = np.asarray(model.fit_predict(x_train), dtype=np.int32)
+            record(
+                Candidate(
+                    f"{prefix}_k{k}",
+                    type(model).__name__,
+                    labels,
+                    model.predict,
+                    float(model.bic(x_train))
+                    if isinstance(model, GaussianMixture)
+                    else None,
+                )
+            )
 
-        # 2. Gaussian Mixture (GMM)
-        gmm = GaussianMixture(
-            n_components=k, covariance_type="full", n_init=5, random_state=seed
-        ).fit(x_train)
-        gmm_labels = np.asarray(gmm.predict(x_train), dtype=np.int32)
-        gmm_h1 = (
-            np.asarray(gmm.predict(x_h1), dtype=np.int32) if len(x_h1) else np.array([])
-        )
-        gmm_h2 = (
-            np.asarray(gmm.predict(x_h2), dtype=np.int32) if len(x_h2) else np.array([])
-        )
-        _record_candidate(
-            records,
-            fitted_models,
-            name=f"gmm_k{k}",
-            family="GaussianMixture",
-            n_clusters=k,
-            x_train=x_train,
-            labels=gmm_labels,
-            n_sessions_train=n_sessions_train,
-            pred_h1=gmm_h1,
-            pred_h2=gmm_h2,
-            predictor=_make_estimator_predictor(gmm),
-            config=config,
-            extra_bic=float(gmm.bic(x_train)),
-        )
-
-        # 3. Иерархическая кластеризация Уорда (Agglomerative Ward)
         ward = AgglomerativeClustering(n_clusters=k, linkage="ward").fit(x_train)
         ward_labels = np.asarray(ward.labels_, dtype=np.int32)
+        valid_ids = np.unique(ward_labels)
         centroids = np.vstack(
-            [x_train[ward_labels == cid].mean(axis=0) for cid in range(k)]
+            [x_train[ward_labels == cid].mean(axis=0) for cid in valid_ids]
         )
-        ward_h1 = (
-            _nearest_centroid_predict(x_h1, centroids) if len(x_h1) else np.array([])
-        )
-        ward_h2 = (
-            _nearest_centroid_predict(x_h2, centroids) if len(x_h2) else np.array([])
-        )
-        _record_candidate(
-            records,
-            fitted_models,
-            name=f"ward_k{k}",
-            family="AgglomerativeWard",
-            n_clusters=k,
-            x_train=x_train,
-            labels=ward_labels,
-            n_sessions_train=n_sessions_train,
-            pred_h1=ward_h1,
-            pred_h2=ward_h2,
-            predictor=_make_centroid_predictor(centroids),
-            config=config,
-            extra_bic=None,
+        record(
+            Candidate(
+                f"ward_k{k}",
+                "AgglomerativeWard",
+                ward_labels,
+                _make_centroid_predictor(centroids, valid_ids),
+            )
         )
 
-    # 4. Плотностная кластеризация HDBSCAN
     for mcs in config.hdbscan_min_cluster_sizes:
         if mcs >= n_samples:
             continue
-        min_samples = min(15, max(2, mcs // 4))
-        hdb = HDBSCAN(min_cluster_size=mcs, min_samples=min_samples, copy=True).fit(
-            x_train
-        )
-        hdb_labels = np.asarray(hdb.labels_, dtype=np.int32)
-        valid_ids = sorted(cid for cid in set(hdb_labels.tolist()) if cid >= 0)
-        if len(valid_ids) >= 2:
-            valid_arr = np.asarray(valid_ids, dtype=np.int32)
-            centroids = np.vstack(
-                [x_train[hdb_labels == cid].mean(axis=0) for cid in valid_ids]
+        # hdbscan не включает саму точку в min_samples, в отличие от sklearn.
+        hdb = HDBSCAN(
+            min_cluster_size=mcs,
+            min_samples=min(15, max(2, mcs // 4)) - 1,
+            prediction_data=True,
+        ).fit(x_train)
+        record(
+            Candidate(
+                f"hdbscan_mcs{mcs}",
+                "HDBSCAN",
+                np.asarray(hdb.labels_, dtype=np.int32),
+                _make_density_predictor(hdb),
             )
-            predictor_fn = _make_centroid_predictor(centroids, valid_arr)
-            hdb_h1 = predictor_fn(x_h1) if len(x_h1) else np.array([])
-            hdb_h2 = predictor_fn(x_h2) if len(x_h2) else np.array([])
-        else:
-            hdb_h1 = np.array([])
-            hdb_h2 = np.array([])
-            predictor_fn = _zero_predictor
-        _record_candidate(
-            records,
-            fitted_models,
-            name=f"hdbscan_mcs{mcs}",
-            family="HDBSCAN",
-            n_clusters=len(valid_ids),
-            x_train=x_train,
-            labels=hdb_labels,
-            n_sessions_train=n_sessions_train,
-            pred_h1=hdb_h1,
-            pred_h2=hdb_h2,
-            predictor=predictor_fn,
-            config=config,
-            extra_bic=None,
         )
 
     if not records:
         raise ValueError("Не удалось обучить ни одного кандидата кластеризации")
 
     comparison = pl.DataFrame(records).sort(
-        ["is_eligible", "selection_score"], descending=[True, True]
+        ["is_eligible", "selection_score"], descending=[True, True], nulls_last=True
     )
-    best_name = str(comparison["candidate"][0])
-    return comparison, fitted_models[best_name]
+    eligible = comparison.filter(pl.col("is_eligible"))
+    if eligible.is_empty():
+        raise ValueError(
+            "Нет допустимых кандидатов кластеризации:\n"
+            + str(
+                comparison.select(
+                    "candidate",
+                    "n_clusters",
+                    "noise_share",
+                    "min_cluster_share",
+                    "max_cluster_share",
+                )
+            )
+        )
+    return comparison, candidates[str(eligible["candidate"][0])]
 
 
-def _record_candidate(
-    records: list[dict[str, Any]],
-    fitted_models: dict[str, dict[str, Any]],
-    *,
-    name: str,
-    family: str,
-    n_clusters: int,
+def _score_candidate(
+    candidate: Candidate,
     x_train: np.ndarray,
-    labels: np.ndarray,
     n_sessions_train: np.ndarray,
-    pred_h1: np.ndarray,
-    pred_h2: np.ndarray,
-    predictor: Any,
+    x_h1: np.ndarray,
+    x_h2: np.ndarray,
     config: ClusteringConfig,
-    extra_bic: float | None,
-) -> None:
+) -> dict[str, Any]:
+    labels = candidate.labels
     non_noise = labels >= 0
+    _, counts = np.unique(labels[non_noise], return_counts=True)
+    n_clusters = len(counts)
     noise_share = float((~non_noise).mean())
-    if n_clusters >= 2 and int(non_noise.sum()) > n_clusters:
+    shares = counts / len(labels)
+    min_share = float(shares.min()) if n_clusters else 0.0
+    max_share = float(shares.max()) if n_clusters else 0.0
+    valid_partition = (
+        2 <= n_clusters < int(non_noise.sum())
+        and len(np.unique(x_train[non_noise], axis=0)) >= n_clusters
+    )
+    sil: float | None = None
+    dbi: float | None = None
+    chi: float | None = None
+    if valid_partition:
         sil = float(silhouette_score(x_train[non_noise], labels[non_noise]))
         dbi = float(davies_bouldin_score(x_train[non_noise], labels[non_noise]))
         chi = float(calinski_harabasz_score(x_train[non_noise], labels[non_noise]))
-        _, counts = np.unique(labels[non_noise], return_counts=True)
-        shares = counts / len(labels)
-        min_share = float(shares.min())
-        max_share = float(shares.max())
-    else:
-        sil = -1.0
-        dbi = 99.0
-        chi = 0.0
-        min_share = 0.0
-        max_share = 1.0
 
-    ari_h1_h2 = (
-        float(adjusted_rand_score(pred_h1, pred_h2))
-        if len(pred_h1) >= 2 and len(pred_h1) == len(pred_h2) and n_clusters >= 2
-        else 0.0
+    stability = _paired_stability(
+        candidate.predict(x_h1) if len(x_h1) else np.array([], dtype=np.int32),
+        candidate.predict(x_h2) if len(x_h2) else np.array([], dtype=np.int32),
     )
     vol_nmi = _volume_quartile_nmi(n_sessions_train, labels)
     min_k_target = min(4, max(config.candidate_k))
     eligible = (
-        n_clusters >= min_k_target
+        valid_partition
+        and n_clusters >= min_k_target
         and noise_share <= 0.15
         and min_share >= config.min_cluster_share
         and max_share <= config.max_cluster_share
     )
-    # Многокритериальный балл строго на Train (без Val/Test):
-    # компактность с поправкой на долю шума + устойчивость внутри Train - штрафы.
-    effective_sil = (1.0 - noise_share) * sil if sil > -1.0 else -1.0
+    # Шум исключён из ARI; покрытие не позволяет выиграть на малом подмножестве.
     score = (
-        effective_sil
-        + 0.55 * ari_h1_h2
-        - 0.08 * min(dbi, 10.0)
-        - 0.15 * vol_nmi
-        - 0.50 * noise_share
+        (
+            (1.0 - noise_share) * sil
+            + 0.55 * stability.ari * stability.coverage
+            - 0.08 * min(dbi, 10.0)
+            - 0.15 * vol_nmi
+            - 0.50 * noise_share
+            - 0.50 * (1.0 - stability.coverage)
+        )
+        if sil is not None and dbi is not None
+        else None
     )
-    records.append(
-        {
-            "candidate": name,
-            "family": family,
-            "n_clusters": n_clusters,
-            "is_eligible": eligible,
-            "selection_score": round(score, 6),
-            "silhouette": round(sil, 6),
-            "davies_bouldin": round(dbi, 6),
-            "calinski_harabasz": round(chi, 2),
-            "train_split_ari": round(ari_h1_h2, 6),
-            "volume_quartile_nmi": round(vol_nmi, 6),
-            "min_cluster_share": round(min_share, 6),
-            "max_cluster_share": round(max_share, 6),
-            "noise_share": round(noise_share, 6),
-            "bic": round(extra_bic, 2) if extra_bic is not None else None,
-        }
-    )
-    fitted_models[name] = {
-        "name": name,
-        "family": family,
+    return {
+        "candidate": candidate.name,
+        "family": candidate.family,
         "n_clusters": n_clusters,
-        "labels": labels,
-        "predictor": predictor,
+        "is_eligible": eligible,
+        "selection_score": round(score, 6) if score is not None else None,
+        "silhouette": round(sil, 6) if sil is not None else None,
+        "davies_bouldin": round(dbi, 6) if dbi is not None else None,
+        "calinski_harabasz": round(chi, 2) if chi is not None else None,
+        "train_split_ari": round(stability.ari, 6),
+        "train_split_coverage": round(stability.coverage, 6),
+        "train_split_paired_users": stability.paired_users,
+        "train_split_clustered_users": stability.clustered_users,
+        "volume_quartile_nmi": round(vol_nmi, 6),
+        "min_cluster_share": round(min_share, 6),
+        "max_cluster_share": round(max_share, 6),
+        "noise_share": round(noise_share, 6),
+        "bic": round(candidate.bic, 2) if candidate.bic is not None else None,
     }
 
 
@@ -880,20 +876,7 @@ def build_cluster_profiles(labeled_users: pl.DataFrame) -> pl.DataFrame:
             (pl.len() / total_users).alias("user_share"),
             pl.col("n_sessions").median().alias("median_sessions"),
             pl.col("active_days").median().alias("median_active_days"),
-            pl.col("top1_station_share").median().alias("top1_station_share"),
-            pl.col("top2_station_share").median().alias("top2_station_share"),
-            pl.col("norm_station_entropy").median().alias("norm_station_entropy"),
-            pl.col("stations_per_active_day").median().alias("stations_per_active_day"),
-            pl.col("radius_of_gyration_km").median().alias("radius_of_gyration_km"),
-            pl.col("handover_rate").median().alias("handover_rate"),
-            pl.col("median_handover_km").median().alias("median_handover_km"),
-            pl.col("night_share").median().alias("night_share"),
-            pl.col("morning_share").median().alias("morning_share"),
-            pl.col("day_share").median().alias("day_share"),
-            pl.col("evening_share").median().alias("evening_share"),
-            pl.col("weekend_share").median().alias("weekend_share"),
-            pl.col("sessions_per_active_day").median().alias("sessions_per_active_day"),
-            pl.col("median_duration_sec").median().alias("median_duration_sec"),
+            pl.col(*FEATURE_COLUMNS, "day_share").median(),
         )
         .sort("cluster_id")
     )
@@ -1126,30 +1109,26 @@ def _eval_split_ari(
     train_labels: np.ndarray,
     eval_features: pl.DataFrame,
     preprocessor: FittedPreprocessor,
-    predictor: Any,
-    label_mapping: dict[int, int],
+    predictor: Callable[[np.ndarray], np.ndarray],
     min_eval_sessions: int,
-) -> tuple[float, int]:
+) -> Stability:
     eval_active = eval_features.filter(
         (pl.col("n_sessions") >= min_eval_sessions) & (pl.col("unique_stations") >= 1)
     )
-    if eval_active.is_empty():
-        return 0.0, 0
     train_lookup = pl.DataFrame(
         {
             "user_id": train_active["user_id"],
             "train_cluster": pl.Series(train_labels, dtype=pl.Int32),
         }
-    ).filter(pl.col("train_cluster") >= 0)
-    paired = eval_active.join(train_lookup, on="user_id", how="inner").sort("user_id")
-    if len(paired) < 2:
-        return 0.0, len(paired)
-    raw_pred = predictor(preprocessor.transform(paired))
-    mapped_pred = np.array(
-        [label_mapping.get(int(lbl), int(lbl)) for lbl in raw_pred], dtype=np.int32
     )
-    ari = float(adjusted_rand_score(paired["train_cluster"].to_numpy(), mapped_pred))
-    return ari, len(paired)
+    paired = eval_active.join(train_lookup, on="user_id", how="inner").sort("user_id")
+    raw_pred = (
+        predictor(preprocessor.transform(paired))
+        if len(paired)
+        else np.array([], dtype=np.int32)
+    )
+    # ARI инвариантен к нумерации кластеров: маппинг меток не нужен.
+    return _paired_stability(paired["train_cluster"].to_numpy(), raw_pred)
 
 
 def run_clustering(
@@ -1218,13 +1197,17 @@ def run_clustering(
         .sort("user_id")
     )
     x_h1 = (
-        preprocessor.transform(common_h.join(h1_feat, on="user_id", how="inner"))
-        if len(common_h) >= 2
+        preprocessor.transform(
+            common_h.join(h1_feat, on="user_id", how="inner").sort("user_id")
+        )
+        if len(common_h)
         else np.empty((0, x_train.shape[1]))
     )
     x_h2 = (
-        preprocessor.transform(common_h.join(h2_feat, on="user_id", how="inner"))
-        if len(common_h) >= 2
+        preprocessor.transform(
+            common_h.join(h2_feat, on="user_id", how="inner").sort("user_id")
+        )
+        if len(common_h)
         else np.empty((0, x_train.shape[1]))
     )
 
@@ -1238,13 +1221,8 @@ def run_clustering(
         seed=seed,
     )
 
-    raw_labels = np.asarray(winner["labels"], dtype=np.int32)
+    raw_labels = winner.labels
     canon_labels = _canonicalize_labels(raw_labels, active_train)
-    label_mapping = {
-        int(old_l): int(new_l)
-        for old_l, new_l in zip(raw_labels.tolist(), canon_labels.tolist(), strict=True)
-        if old_l >= 0
-    }
 
     labeled_active = active_train.with_columns(
         pl.Series("cluster_id", canon_labels, dtype=pl.Int32)
@@ -1272,22 +1250,20 @@ def run_clustering(
         stations,
         cutoff_time=splits.right_censor_start,
     )
-    val_ari, val_paired = _eval_split_ari(
+    val_stability = _eval_split_ari(
         active_train,
         canon_labels,
         val_features,
         preprocessor,
-        winner["predictor"],
-        label_mapping,
+        winner.predict,
         clustering_cfg.min_eval_sessions,
     )
-    test_ari, test_paired = _eval_split_ari(
+    test_stability = _eval_split_ari(
         active_train,
         canon_labels,
         test_features,
         preprocessor,
-        winner["predictor"],
-        label_mapping,
+        winner.predict,
         clustering_cfg.min_eval_sessions,
     )
 
@@ -1300,6 +1276,7 @@ def run_clustering(
         "n_train_users": len(all_users),
         "n_active_clustered_users": int((canon_labels >= 0).sum()),
         "n_episodic_users": len(episodic_train),
+        "n_density_noise_users": int((canon_labels == DENSITY_NOISE_CLUSTER_ID).sum()),
         "pca_components": int(x_train.shape[1]),
         "pca_explained_variance": round(
             float(preprocessor.pca.explained_variance_ratio_.sum()), 6
@@ -1309,10 +1286,17 @@ def run_clustering(
         "davies_bouldin": float(best_row["davies_bouldin"]),
         "calinski_harabasz": float(best_row["calinski_harabasz"]),
         "train_split_ari": float(best_row["train_split_ari"]),
-        "val_ari": round(val_ari, 6),
-        "test_ari": round(test_ari, 6),
-        "val_paired_users": val_paired,
-        "test_paired_users": test_paired,
+        "train_split_coverage": float(best_row["train_split_coverage"]),
+        "train_split_paired_users": int(best_row["train_split_paired_users"]),
+        "train_split_clustered_users": int(best_row["train_split_clustered_users"]),
+        "val_ari": round(val_stability.ari, 6),
+        "test_ari": round(test_stability.ari, 6),
+        "val_paired_users": val_stability.paired_users,
+        "test_paired_users": test_stability.paired_users,
+        "val_clustered_users": val_stability.clustered_users,
+        "test_clustered_users": test_stability.clustered_users,
+        "val_coverage": round(val_stability.coverage, 6),
+        "test_coverage": round(test_stability.coverage, 6),
         "volume_quartile_nmi": float(best_row["volume_quartile_nmi"]),
         "min_cluster_share": float(best_row["min_cluster_share"]),
         "max_cluster_share": float(best_row["max_cluster_share"]),
@@ -1344,8 +1328,8 @@ def run_clustering(
         best_row["candidate"],
         best_row["n_clusters"],
         best_row["silhouette"],
-        val_ari,
-        test_ari,
+        val_stability.ari,
+        test_stability.ari,
     )
     return saved
 
