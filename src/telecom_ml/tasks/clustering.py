@@ -9,11 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 import polars as pl
-import seaborn as sns
 import yaml
 from sklearn.cluster import HDBSCAN, AgglomerativeClustering, KMeans
 from sklearn.decomposition import PCA
@@ -999,6 +996,10 @@ def _save_figures(
     tower_clusters: pl.DataFrame,
     figures_dir: Path,
 ) -> None:
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    import seaborn as sns
+
     figures_dir.mkdir(parents=True, exist_ok=True)
     sns.set_theme(style="whitegrid")
 

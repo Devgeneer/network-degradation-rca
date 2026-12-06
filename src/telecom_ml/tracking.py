@@ -6,10 +6,12 @@ import numbers
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-import optuna
+
+if TYPE_CHECKING:
+    import optuna
 
 type MetricValue = int | float | np.integer[Any] | np.floating[Any]
 
@@ -66,7 +68,9 @@ def create_optuna_study(
     direction: Literal["minimize", "maximize"] = "minimize",
     seed: int = 42,
     storage_path: Path | None = None,
-) -> optuna.Study:
+) -> "optuna.Study":
+    import optuna
+
     if direction not in ("minimize", "maximize"):
         raise ValueError(
             f"direction должен быть 'minimize' или 'maximize', получено {direction!r}"
