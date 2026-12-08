@@ -3,7 +3,11 @@ from datetime import datetime, timedelta
 import polars as pl
 import pytest
 
-from telecom_ml.tasks.user_features import extract_user_features
+from telecom_ml.tasks.user_features import (
+    apply_empirical_bayes_smoothing,
+    extract_user_features,
+    fit_empirical_bayes_priors,
+)
 
 
 def _make_stations() -> pl.DataFrame:
@@ -70,20 +74,20 @@ def test_extract_features_edge_cases_and_imputed_coords() -> None:
     assert stat_row["top1_station_share"] == pytest.approx(1.0)
     assert stat_row["norm_station_entropy"] == pytest.approx(0.0)
     assert stat_row["radius_of_gyration_km"] == pytest.approx(0.0)
-    assert stat_row["handover_rate"] == pytest.approx(0.0)
+    assert stat_row["active_handover_rate"] == pytest.approx(0.0)
 
-    # Цепочка 0 -> (-1) -> 2 разорвана; остаётся только переход 2 -> 3 (~18 км)
+    # Цепочка 0 -> (-1) -> 2 разорвана; остаётся переход 2 -> 3 (пауза 300с <= 300с)
     broken_row = feat.filter(pl.col("user_id") == "broken_chain").row(0, named=True)
     assert broken_row["unique_stations"] == 3
-    assert broken_row["handover_rate"] == pytest.approx(1.0)
-    assert 10.0 < broken_row["median_handover_km"] < 30.0
+    assert broken_row["active_handover_rate"] == pytest.approx(1.0)
+    assert 10.0 < broken_row["active_handover_km"] < 30.0
 
     unk_row = feat.filter(pl.col("user_id") == "only_unknown").row(0, named=True)
     assert unk_row["unique_stations"] == 0
+    assert unk_row["geo_events"] == 0
     assert unk_row["primary_station_id"] == -1
     assert unk_row["unknown_station_share"] == pytest.approx(1.0)
-    assert unk_row["stations_per_active_day"] == 0.0
-    assert broken_row["stations_per_active_day"] == 3.0
+    assert broken_row["stations_per_geo_day"] == 3.0
 
 
 def test_behavioral_features_are_volume_deconfounded() -> None:
@@ -124,15 +128,16 @@ def test_behavioral_features_are_volume_deconfounded() -> None:
         "top2_station_share",
         "norm_station_entropy",
         "radius_of_gyration_km",
-        "morning_share",
-        "evening_share",
-        "weekend_share",
-        "sessions_per_active_day",
-        "stations_per_active_day",
-        "median_duration_sec",
+        "returner_index",
+        "workday_online_share",
+        "evening_online_share",
+        "weekend_online_share",
+        "episodes_per_active_day",
+        "stations_per_geo_day",
+        "median_episode_sec",
     ):
         assert short[invariant_col] == pytest.approx(long[invariant_col], rel=1e-6)
-    assert short["stations_per_active_day"] == 2.0
+    assert short["stations_per_geo_day"] == 2.0
 
 
 def test_empty_features_schema_and_causal_cutoff_invariance() -> None:
@@ -188,4 +193,213 @@ def test_empty_features_schema_and_causal_cutoff_invariance() -> None:
     assert f1.schema == empty.schema
     assert len(pl.concat([f1, empty], how="vertical")) == 1
     assert f1.equals(f2)
-    assert f1["median_duration_sec"][0] < 600.0
+    assert f1["median_episode_sec"][0] <= 300.0
+
+
+def test_product_features_merge_overlaps_and_slice_online_time_causally() -> None:
+    stations = _make_stations()
+    # Будний понедельник: два перекрывающихся bearer-соединения через границу 18:00
+    # [17:00..19:00] и параллельный [17:00..18:00] + ночной хвост с клиппингом по cutoff
+    sessions = pl.DataFrame(
+        {
+            "user_id": ["u1", "u1", "u1", "u_future"],
+            "start_time": [
+                datetime(2014, 6, 2, 17, 0, 0),
+                datetime(2014, 6, 2, 17, 0, 0),
+                datetime(2014, 6, 2, 23, 30, 0),
+                datetime(2014, 6, 3, 2, 0, 0),
+            ],
+            "end_time": [
+                datetime(2014, 6, 2, 19, 0, 0),
+                datetime(2014, 6, 2, 18, 0, 0),
+                datetime(2014, 6, 3, 5, 0, 0),
+                datetime(2014, 6, 3, 3, 0, 0),
+            ],
+            "station_id": pl.Series([0, 0, 1, 1], dtype=pl.Int32),
+        }
+    )
+    cutoff = datetime(2014, 6, 3, 1, 0, 0)
+    f_fwd = extract_user_features(sessions, stations, cutoff_time=cutoff)
+    f_rev = extract_user_features(sessions.reverse(), stations, cutoff_time=cutoff)
+    empty = extract_user_features(sessions.head(0), stations)
+
+    assert f_fwd.schema == empty.schema
+    assert f_fwd.equals(f_rev)
+    assert f_fwd["user_id"].to_list() == ["u1"]
+
+    row = f_fwd.row(0, named=True)
+    assert row["n_sessions"] == 3
+    assert row["n_episodes"] == 2
+    assert row["overlap_session_share"] == pytest.approx(1.0 / 3.0)
+    assert row["total_online_sec"] == pytest.approx(12600.0)
+    assert row["workday_online_share"] == pytest.approx(3600.0 / 12600.0)
+    assert row["evening_online_share"] == pytest.approx(5400.0 / 12600.0)
+    assert row["night_online_share"] == pytest.approx(3600.0 / 12600.0)
+    assert row["work_offwork_km"] > 5.0
+
+
+def test_product_features_ignore_unknown_day_drift_and_separate_active_handovers() -> (
+    None
+):
+    stations = _make_stations()
+    base = pl.DataFrame(
+        {
+            "user_id": ["u1", "u1", "u1"],
+            "start_time": [
+                datetime(2014, 6, 2, 10, 0, 0),
+                # Хэндовер на ходу через 30 секунд (0 -> 1)
+                datetime(2014, 6, 2, 10, 10, 30),
+                # Смена БС на следующий день (> 300с — не хэндовер в движении)
+                datetime(2014, 6, 3, 10, 0, 0),
+            ],
+            "end_time": [
+                datetime(2014, 6, 2, 10, 10, 0),
+                datetime(2014, 6, 2, 10, 20, 0),
+                datetime(2014, 6, 3, 10, 15, 0),
+            ],
+            "station_id": pl.Series([0, 1, 0], dtype=pl.Int32),
+        }
+    )
+    # Добавляем два дня только с неизвестной БС (-1) после известных сессий
+    with_unknown_days = pl.concat(
+        [
+            base,
+            pl.DataFrame(
+                {
+                    "user_id": ["u1", "u1"],
+                    "start_time": [
+                        datetime(2014, 6, 4, 12, 0, 0),
+                        datetime(2014, 6, 5, 12, 0, 0),
+                    ],
+                    "end_time": [
+                        datetime(2014, 6, 4, 12, 5, 0),
+                        datetime(2014, 6, 5, 12, 5, 0),
+                    ],
+                    "station_id": pl.Series([-1, -1], dtype=pl.Int32),
+                }
+            ),
+        ],
+        how="vertical",
+    )
+
+    f_clean = extract_user_features(base, stations).row(0, named=True)
+    f_drift = extract_user_features(with_unknown_days, stations).row(0, named=True)
+
+    # Из 2 переходов только первый имеет паузу <= 300с -> active_handover_rate = 0.5
+    assert f_clean["active_handover_rate"] == pytest.approx(0.5)
+    # При добавлении дней с -1 географические метрики не деградируют
+    assert f_clean["stations_per_geo_day"] == pytest.approx(
+        f_drift["stations_per_geo_day"]
+    )
+    assert f_clean["anchor_day_return_rate"] == pytest.approx(
+        f_drift["anchor_day_return_rate"]
+    )
+    assert f_clean["top1_station_share"] == pytest.approx(f_drift["top1_station_share"])
+    assert f_clean["handovers_per_online_hour"] == pytest.approx(
+        f_drift["handovers_per_online_hour"]
+    )
+
+
+def test_empirical_bayes_smoothing_shrinks_small_samples_toward_train_prior() -> None:
+    stations = _make_stations()
+    rows = []
+    # Надёжная популяция Train со средней долей ночи ~0.0
+    for idx in range(6):
+        for step in range(6):
+            ts = datetime(2014, 6, 2 + step, 12, 0, 0)
+            rows.append((f"reg_{idx}", ts, ts + timedelta(minutes=10), step % 2))
+    # Малоактивный пользователь с 1 ночной сессией (сырая доля 1.0)
+    ts_night = datetime(2014, 6, 2, 2, 0, 0)
+    rows.append(("tiny_night", ts_night, ts_night + timedelta(minutes=10), 0))
+
+    sessions = pl.DataFrame(
+        rows,
+        schema={
+            "user_id": pl.String,
+            "start_time": pl.Datetime("us"),
+            "end_time": pl.Datetime("us"),
+            "station_id": pl.Int32,
+        },
+        orient="row",
+    )
+    feat = extract_user_features(sessions, stations)
+    priors = fit_empirical_bayes_priors(feat, min_geo_events=5)
+    smoothed = apply_empirical_bayes_smoothing(feat, priors)
+
+    raw_tiny = feat.filter(pl.col("user_id") == "tiny_night")["night_online_share"][0]
+    eb_tiny = smoothed.filter(pl.col("user_id") == "tiny_night")["night_online_share"][
+        0
+    ]
+    assert raw_tiny == pytest.approx(1.0)
+    assert eb_tiny < 0.25
+
+
+def test_nested_parallel_bearer_and_ambiguous_multi_bs_starts() -> None:
+    stations = _make_stations()
+    sessions = pl.DataFrame(
+        {
+            "user_id": [
+                # Сессия [10:00..12:00] на БС 0, внутри пинг [10:01..10:02],
+                # и переход на БС 1 в 10:20 (на фоне открытой сессии БС 0)
+                "nested_ho",
+                "nested_ho",
+                "nested_ho",
+                # Только коллизии одновременных стартов на разных БС (geo_events = 0)
+                "ambig",
+                "ambig",
+                "ambig",
+                "ambig",
+                "ambig",
+                "ambig",
+            ],
+            "start_time": [
+                datetime(2014, 6, 2, 10, 0, 0),
+                datetime(2014, 6, 2, 10, 1, 0),
+                datetime(2014, 6, 2, 10, 20, 0),
+                datetime(2014, 6, 2, 11, 0, 0),
+                datetime(2014, 6, 2, 11, 0, 0),
+                datetime(2014, 6, 2, 12, 0, 0),
+                datetime(2014, 6, 2, 12, 0, 0),
+                datetime(2014, 6, 2, 13, 0, 0),
+                datetime(2014, 6, 2, 13, 0, 0),
+            ],
+            "end_time": [
+                datetime(2014, 6, 2, 12, 0, 0),
+                datetime(2014, 6, 2, 10, 2, 0),
+                datetime(2014, 6, 2, 10, 30, 0),
+                datetime(2014, 6, 2, 11, 5, 0),
+                datetime(2014, 6, 2, 11, 5, 0),
+                datetime(2014, 6, 2, 12, 5, 0),
+                datetime(2014, 6, 2, 12, 5, 0),
+                datetime(2014, 6, 2, 13, 5, 0),
+                datetime(2014, 6, 2, 13, 5, 0),
+            ],
+            "station_id": pl.Series([0, 0, 1, 0, 1, 1, 2, 0, 2], dtype=pl.Int32),
+        }
+    )
+
+    feat = extract_user_features(sessions, stations)
+    nested = feat.filter(pl.col("user_id") == "nested_ho").row(0, named=True)
+    assert nested["active_handover_rate"] == pytest.approx(0.5)
+    assert nested["active_handover_km"] > 5.0
+    assert nested["returner_index"] == pytest.approx(1.0)
+
+    # Explorer: две близкие БС (0 и 3) + редкий выезд на БС 2 -> s_2 < 0.4
+    exp_sess = pl.DataFrame(
+        {
+            "user_id": ["exp"] * 7,
+            "start_time": [datetime(2014, 6, 2, 9 + i, 0, 0) for i in range(7)],
+            "end_time": [datetime(2014, 6, 2, 9 + i, 10, 0) for i in range(7)],
+            "station_id": pl.Series([0, 0, 0, 3, 3, 3, 2], dtype=pl.Int32),
+        }
+    )
+    exp_row = extract_user_features(exp_sess, stations).row(0, named=True)
+    assert 0.05 < exp_row["returner_index"] < 0.40
+
+    ambig = feat.filter(pl.col("user_id") == "ambig").row(0, named=True)
+    assert ambig["known_sessions"] == 6
+    assert ambig["geo_events"] == 0
+    assert ambig["unique_stations"] == 0
+    # Неоднозначный профиль с geo_events == 0 не искажает априорную долю top1
+    priors = fit_empirical_bayes_priors(feat, min_geo_events=5)
+    assert priors["top1_station_share"] == pytest.approx(nested["top1_station_share"])

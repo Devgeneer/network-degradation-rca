@@ -32,13 +32,10 @@ clustering:
   output_dir: data/artifacts/clustering
   metrics_path: reports/clustering_metrics.json
   figures_dir: reports/figures/clustering
-  min_train_sessions: 20
-  min_known_sessions: 5
-  min_eval_sessions: 10
+  min_geo_events: 5
   winsor_lower_quantile: 0.005
   winsor_upper_quantile: 0.995
   pca_variance: 0.90
-  candidate_k: [3, 4, 5, 6]
-  hdbscan_min_cluster_sizes: [60, 100, 150]
-  min_cluster_share: 0.02
-  max_cluster_share: 0.55
+  candidate_k: [3, 4, 5, 6, 7]
+  min_cluster_share: 0.03
+  max_cluster_share: 0.50
