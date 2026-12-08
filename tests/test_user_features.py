@@ -516,3 +516,139 @@ def test_window_start_clipping_touching_sessions_3h_cap_and_missing_anchors() ->
     ).row(0, named=True)
     assert blk_row["total_online_sec"] == pytest.approx(3600.0)
     assert blk_row["n_transitions"] == 0
+
+
+def test_exclude_window_causal_cutoff_session_counts_and_active_days() -> None:
+    stations = _make_stations()
+    excl = (datetime(2014, 7, 5, 10, 0, 0), datetime(2014, 7, 5, 12, 0, 0))
+
+    # 1. cutoff внутри exclude_window не создаёт фантомный фрагмент после cutoff
+    cutoff_mid = datetime(2014, 7, 5, 10, 30, 0)
+    s_long = pl.DataFrame(
+        {
+            "user_id": ["u1"],
+            "start_time": [datetime(2014, 7, 5, 10, 10, 0)],
+            "end_time": [datetime(2014, 7, 5, 13, 0, 0)],
+            "station_id": pl.Series([0], dtype=pl.Int32),
+        }
+    )
+    s_short = s_long.with_columns(
+        pl.lit(datetime(2014, 7, 5, 11, 0, 0)).alias("end_time")
+    )
+    f_long = extract_user_features(
+        s_long, stations, cutoff_time=cutoff_mid, exclude_window=excl
+    )
+    f_short = extract_user_features(
+        s_short, stations, cutoff_time=cutoff_mid, exclude_window=excl
+    )
+    assert f_long.is_empty()
+    assert f_long.equals(f_short)
+
+    # Префрагмент целиком до window_start удаляется, а нулевой пинг внутри окна остаётся
+    pre_and_zero = pl.DataFrame(
+        {
+            "user_id": ["u_pre", "u_zero"],
+            "start_time": [
+                datetime(2014, 7, 5, 9, 30, 0),
+                datetime(2014, 7, 5, 12, 30, 0),
+            ],
+            "end_time": [
+                datetime(2014, 7, 5, 11, 30, 0),
+                datetime(2014, 7, 5, 12, 30, 0),
+            ],
+            "station_id": pl.Series([0, 0], dtype=pl.Int32),
+        }
+    )
+    f_pz = extract_user_features(
+        pre_and_zero,
+        stations,
+        window_start=datetime(2014, 7, 5, 11, 0, 0),
+        cutoff_time=datetime(2014, 7, 5, 15, 0, 0),
+        exclude_window=excl,
+    )
+    assert f_pz["user_id"].to_list() == ["u_zero"]
+    assert f_pz["active_days"][0] == 1
+
+    # 2. Разрезанная exclude_window сессия + нулевой пинг: n_sessions=2, zero_ping=0.5,
+    # geo_events не удваивается и не создаёт ложный дневной якорь в b_end
+    split_sess = pl.DataFrame(
+        {
+            "user_id": ["u_sp", "u_sp"],
+            "start_time": [
+                datetime(2014, 7, 7, 7, 30, 0),
+                datetime(2014, 7, 7, 20, 0, 0),
+            ],
+            "end_time": [
+                datetime(2014, 7, 7, 12, 30, 0),
+                datetime(2014, 7, 7, 20, 0, 0),
+            ],
+            "station_id": pl.Series([0, 0], dtype=pl.Int32),
+        }
+    )
+    excl_mon = (datetime(2014, 7, 7, 10, 0, 0), datetime(2014, 7, 7, 12, 0, 0))
+    sp_row = extract_user_features(split_sess, stations, exclude_window=excl_mon).row(
+        0, named=True
+    )
+    assert sp_row["n_sessions"] == 2
+    assert sp_row["known_sessions"] == 2
+    assert sp_row["geo_events"] == 2
+    assert sp_row["n_episodes"] == 3
+    assert sp_row["zero_ping_share"] == pytest.approx(0.5)
+    assert sp_row["total_online_sec"] == pytest.approx(10800.0)
+    assert sp_row["work_offwork_km"] is None
+
+    # Окончание внутри exclude_window цензурируется и не влияет на capped_3h_share
+    cens_a = pl.DataFrame(
+        {
+            "user_id": ["u_cens"],
+            "start_time": [datetime(2014, 7, 5, 7, 20, 0)],
+            "end_time": [datetime(2014, 7, 5, 10, 20, 0)],
+            "station_id": pl.Series([0], dtype=pl.Int32),
+        }
+    )
+    cens_b = cens_a.with_columns(
+        pl.lit(datetime(2014, 7, 5, 10, 40, 0)).alias("end_time")
+    )
+    assert extract_user_features(cens_a, stations, exclude_window=excl).equals(
+        extract_user_features(cens_b, stations, exclude_window=excl)
+    )
+
+    # 3. active_days и geo_active_days (в т.ч. для Datetime("ms")): сессия 23:00–01:00
+    # эквивалентна двум смежным в полночь; правая граница 00:00 не захватывает сутки
+    midnight_df = pl.DataFrame(
+        {
+            "user_id": ["u_one", "u_two", "u_two", "u_end_mid"],
+            "start_time": pl.Series(
+                [
+                    datetime(2014, 7, 1, 23, 0, 0),
+                    datetime(2014, 7, 1, 23, 0, 0),
+                    datetime(2014, 7, 2, 0, 0, 0),
+                    datetime(2014, 7, 1, 23, 0, 0),
+                ],
+                dtype=pl.Datetime("ms"),
+            ),
+            "end_time": pl.Series(
+                [
+                    datetime(2014, 7, 2, 1, 0, 0),
+                    datetime(2014, 7, 2, 0, 0, 0),
+                    datetime(2014, 7, 2, 1, 0, 0),
+                    datetime(2014, 7, 2, 0, 0, 0),
+                ],
+                dtype=pl.Datetime("ms"),
+            ),
+            "station_id": pl.Series([0, 0, 0, 0], dtype=pl.Int32),
+        }
+    )
+    m_feat = extract_user_features(midnight_df, stations)
+    r_one = m_feat.filter(pl.col("user_id") == "u_one").row(0, named=True)
+    r_two = m_feat.filter(pl.col("user_id") == "u_two").row(0, named=True)
+    r_mid = m_feat.filter(pl.col("user_id") == "u_end_mid").row(0, named=True)
+    assert r_one["active_days"] == 2
+    assert r_one["geo_active_days"] == 2
+    assert r_two["active_days"] == 2
+    assert r_two["geo_active_days"] == 2
+    assert r_one["online_min_per_active_day"] == pytest.approx(60.0)
+    assert r_two["online_min_per_active_day"] == pytest.approx(60.0)
+    assert r_mid["active_days"] == 1
+    assert r_mid["geo_active_days"] == 1
+    assert r_mid["online_min_per_active_day"] == pytest.approx(60.0)
