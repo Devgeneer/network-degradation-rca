@@ -403,3 +403,116 @@ def test_nested_parallel_bearer_and_ambiguous_multi_bs_starts() -> None:
     # Неоднозначный профиль с geo_events == 0 не искажает априорную долю top1
     priors = fit_empirical_bayes_priors(feat, min_geo_events=5)
     assert priors["top1_station_share"] == pytest.approx(nested["top1_station_share"])
+
+
+def test_window_start_clipping_touching_sessions_3h_cap_and_missing_anchors() -> None:
+    stations = _make_stations()
+    w_start = datetime(2014, 7, 1, 0, 0, 0)
+    w_end = datetime(2014, 8, 1, 0, 0, 0)
+
+    sessions = pl.DataFrame(
+        {
+            "user_id": [
+                # До окна и ровно до левой границы -> не попадают в окно июля
+                "u_drop",
+                "u_drop_edge",
+                # Пересекает левую границу [23:30..01:00] + хэндовер в 01:02
+                "u_cross",
+                "u_cross",
+                # Смежные сессии [10:00..11:00] и [11:00..12:00] без перекрытия
+                "u_touch",
+                "u_touch",
+                # 3ч лимит (10800с) против >3ч (14400с); нет будничного якоря
+                "u_cap_eve",
+                "u_cap_eve",
+            ],
+            "start_time": [
+                datetime(2014, 6, 30, 22, 0, 0),
+                datetime(2014, 6, 30, 23, 50, 0),
+                datetime(2014, 6, 30, 23, 30, 0),
+                datetime(2014, 7, 1, 1, 2, 0),
+                datetime(2014, 7, 2, 10, 0, 0),
+                datetime(2014, 7, 2, 11, 0, 0),
+                datetime(2014, 7, 2, 19, 0, 0),
+                datetime(2014, 7, 3, 19, 0, 0),
+            ],
+            "end_time": [
+                datetime(2014, 6, 30, 23, 0, 0),
+                datetime(2014, 7, 1, 0, 0, 0),
+                datetime(2014, 7, 1, 1, 0, 0),
+                datetime(2014, 7, 1, 1, 32, 0),
+                datetime(2014, 7, 2, 11, 0, 0),
+                datetime(2014, 7, 2, 12, 0, 0),
+                datetime(2014, 7, 2, 22, 0, 0),  # ровно 10800 с (capped_3h)
+                datetime(2014, 7, 3, 23, 0, 0),  # 14400 с (> 10805 с, не capped_3h)
+            ],
+            "station_id": pl.Series([0, 0, 0, 1, 0, 0, 0, 1], dtype=pl.Int32),
+        }
+    )
+
+    feat = extract_user_features(
+        sessions, stations, window_start=w_start, cutoff_time=w_end
+    )
+    assert set(feat["user_id"].to_list()) == {"u_cross", "u_touch", "u_cap_eve"}
+
+    cross = feat.filter(pl.col("user_id") == "u_cross").row(0, named=True)
+    # Внутри июля учитывается ровно [00:00..01:00] (3600с) + 1800с второй сессии
+    assert cross["total_online_sec"] == pytest.approx(5400.0)
+    assert cross["active_days"] == 1
+    assert cross["night_online_share"] == pytest.approx(1.0)
+    assert cross["n_active_handovers"] == 1
+    assert cross["geo_online_hours"] == pytest.approx(1.5)
+    assert cross["work_offwork_km"] is None
+
+    touch = feat.filter(pl.col("user_id") == "u_touch").row(0, named=True)
+    # Смежные интервалы склеиваются в эпизод 7200с без параллельного наложения
+    assert touch["n_episodes"] == 1
+    assert touch["total_online_sec"] == pytest.approx(7200.0)
+    assert touch["overlap_session_share"] == pytest.approx(0.0)
+    assert touch["work_offwork_km"] is None
+
+    cap_eve = feat.filter(pl.col("user_id") == "u_cap_eve").row(0, named=True)
+    # Из двух сессий (10800с и 14400с) к 3-часовому лимиту относится только первая
+    assert cap_eve["capped_3h_share"] == pytest.approx(0.5)
+    assert cap_eve["work_offwork_km"] is None
+
+    # Незавершённая к cutoff_time 5-часовая сессия не считается 3-часовым лимитом
+    right_clip_df = pl.DataFrame(
+        {
+            "user_id": ["u_open"],
+            "start_time": [datetime(2014, 7, 31, 21, 0, 0)],
+            "end_time": [datetime(2014, 8, 1, 2, 0, 0)],
+            "station_id": pl.Series([0], dtype=pl.Int32),
+        }
+    )
+    open_row = extract_user_features(
+        right_clip_df, stations, window_start=w_start, cutoff_time=w_end
+    ).row(0, named=True)
+    assert open_row["capped_3h_share"] == pytest.approx(0.0)
+
+    # Вырезание окна блэкаута [10:00..12:00) клиппирует края и не связывает переход
+    blackout_df = pl.DataFrame(
+        {
+            "user_id": ["u_blk", "u_blk", "u_blk"],
+            "start_time": [
+                datetime(2014, 7, 5, 9, 30, 0),
+                datetime(2014, 7, 5, 10, 30, 0),
+                datetime(2014, 7, 5, 11, 30, 0),
+            ],
+            "end_time": [
+                datetime(2014, 7, 5, 10, 30, 0),
+                datetime(2014, 7, 5, 11, 0, 0),
+                datetime(2014, 7, 5, 12, 30, 0),
+            ],
+            "station_id": pl.Series([0, 2, 1], dtype=pl.Int32),
+        }
+    )
+    blk_row = extract_user_features(
+        blackout_df,
+        stations,
+        window_start=w_start,
+        cutoff_time=w_end,
+        exclude_window=(datetime(2014, 7, 5, 10, 0, 0), datetime(2014, 7, 5, 12, 0, 0)),
+    ).row(0, named=True)
+    assert blk_row["total_online_sec"] == pytest.approx(3600.0)
+    assert blk_row["n_transitions"] == 0

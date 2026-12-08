@@ -158,15 +158,65 @@ def extract_user_features(
     *,
     window_start: datetime | None = None,
     cutoff_time: datetime | None = None,
+    exclude_window: tuple[datetime, datetime] | None = None,
 ) -> pl.DataFrame:
     """Извлекает каузальные пространственно-временные признаки абонентов."""
+    if (
+        window_start is not None
+        and cutoff_time is not None
+        and window_start >= cutoff_time
+    ):
+        return pl.DataFrame(schema=USER_FEATURE_SCHEMA)
+
     st_coords = effective_station_coordinates(stations)
     lf = sessions.lazy().select("user_id", "start_time", "end_time", "station_id")
-    if window_start is not None:
-        lf = lf.filter(pl.col("start_time") >= window_start)
     if cutoff_time is not None:
         lf = lf.filter(pl.col("start_time") < cutoff_time)
+    if window_start is not None:
+        lf = lf.filter(
+            (pl.col("start_time") >= window_start) | (pl.col("end_time") > window_start)
+        )
 
+    completed_expr = (
+        (pl.col("end_time") <= cutoff_time) if cutoff_time is not None else pl.lit(True)
+    )
+    obs_end_expr = (
+        pl.min_horizontal("end_time", pl.lit(cutoff_time))
+        if cutoff_time is not None
+        else pl.col("end_time")
+    )
+    lf = lf.with_columns(
+        completed_expr.alias("is_completed"),
+        (obs_end_expr - pl.col("start_time"))
+        .dt.total_seconds()
+        .clip(lower_bound=0)
+        .alias("obs_dur"),
+    )
+
+    if exclude_window is not None:
+        b_start, b_end = exclude_window
+        if b_start < b_end:
+            part_pre = lf.filter(pl.col("start_time") < b_start).with_columns(
+                (pl.col("is_completed") & (pl.col("end_time") <= b_start)).alias(
+                    "is_completed"
+                ),
+                pl.min_horizontal("end_time", pl.lit(b_start)).alias("end_time"),
+            )
+            part_post = lf.filter(
+                (pl.col("start_time") >= b_end) | (pl.col("end_time") > b_end)
+            ).with_columns(
+                (pl.col("is_completed") & (pl.col("start_time") >= b_end)).alias(
+                    "is_completed"
+                ),
+                pl.max_horizontal("start_time", pl.lit(b_end)).alias("start_time"),
+            )
+            lf = pl.concat([part_pre, part_post], how="vertical")
+
+    eff_start_expr = (
+        pl.max_horizontal("start_time", pl.lit(window_start))
+        if window_start is not None
+        else pl.col("start_time")
+    )
     raw_end = (
         pl.when(pl.col("end_time") < cutoff_time)
         .then(pl.col("end_time"))
@@ -176,27 +226,28 @@ def extract_user_features(
     )
     df = (
         lf.join(st_coords, on="station_id", how="left")
+        .with_columns(eff_start_expr.alias("eff_start"))
         .with_columns(
-            pl.when(raw_end > pl.col("start_time"))
+            pl.when(raw_end > pl.col("eff_start"))
             .then(raw_end)
-            .otherwise(pl.col("start_time"))
+            .otherwise(pl.col("eff_start"))
             .alias("eff_end")
         )
         .with_columns(
-            (pl.col("eff_end") - pl.col("start_time"))
+            (pl.col("eff_end") - pl.col("eff_start"))
             .dt.total_seconds()
             .clip(lower_bound=0)
             .alias("eff_dur"),
-            pl.col("start_time").dt.date().alias("day"),
-            pl.col("start_time").dt.hour().alias("hour"),
-            (pl.col("start_time").dt.weekday() >= 6).alias("is_wknd"),
+            pl.col("eff_start").dt.date().alias("day"),
+            pl.col("eff_start").dt.hour().alias("hour"),
+            (pl.col("eff_start").dt.weekday() >= 6).alias("is_wknd"),
             (
                 (pl.col("station_id") >= 0)
                 & pl.col("eff_lat").is_not_null()
                 & pl.col("eff_lon").is_not_null()
             ).alias("has_coords"),
         )
-        .sort("user_id", "start_time", "eff_end")
+        .sort(["user_id", "eff_start", "eff_end"], descending=[False, False, True])
         .collect()
     )
     if df.is_empty():
@@ -204,13 +255,21 @@ def extract_user_features(
 
     merged = (
         df.with_columns(
-            pl.col("eff_end").cum_max().shift(1).over("user_id").alias("prev_max_end")
+            pl.col("eff_end").cum_max().shift(1).over("user_id").alias("prev_max_end"),
+            pl.col("eff_start").shift(1).over("user_id").alias("prev_eff_start"),
         )
         .with_columns(
             (
                 pl.col("prev_max_end").is_null()
-                | (pl.col("start_time") > pl.col("prev_max_end"))
-            ).alias("is_new_ep")
+                | (pl.col("eff_start") > pl.col("prev_max_end"))
+            ).alias("is_new_ep"),
+            (
+                pl.col("prev_max_end").is_not_null()
+                & (
+                    (pl.col("eff_start") < pl.col("prev_max_end"))
+                    | (pl.col("eff_start") == pl.col("prev_eff_start"))
+                )
+            ).alias("is_overlap"),
         )
         .with_columns(pl.col("is_new_ep").cum_sum().over("user_id").alias("ep_id"))
     )
@@ -218,9 +277,13 @@ def extract_user_features(
     raw_stats = merged.group_by("user_id").agg(
         pl.len().cast(pl.UInt32).alias("n_sessions"),
         pl.col("is_new_ep").sum().cast(pl.UInt32).alias("n_episodes"),
-        (~pl.col("is_new_ep")).mean().alias("overlap_session_share"),
-        (pl.col("eff_dur") == 0).mean().alias("zero_ping_share"),
-        (pl.col("eff_dur") >= 10795).mean().alias("capped_3h_share"),
+        pl.col("is_overlap").mean().alias("overlap_session_share"),
+        (pl.col("is_completed") & (pl.col("obs_dur") == 0))
+        .mean()
+        .alias("zero_ping_share"),
+        (pl.col("is_completed") & pl.col("obs_dur").is_between(10795, 10805))
+        .mean()
+        .alias("capped_3h_share"),
         pl.col("has_coords").sum().cast(pl.UInt32).alias("known_sessions"),
         (~pl.col("has_coords")).mean().alias("unknown_station_share"),
         pl.col("day").n_unique().cast(pl.UInt32).alias("active_days"),
@@ -229,7 +292,7 @@ def extract_user_features(
     episodes = (
         merged.group_by("user_id", "ep_id")
         .agg(
-            pl.col("start_time").min().alias("ep_start"),
+            pl.col("eff_start").min().alias("ep_start"),
             pl.col("eff_end").max().alias("ep_end"),
         )
         .with_columns(
@@ -328,7 +391,7 @@ def extract_user_features(
         "has_coords"
     ).all()
     collapsed = (
-        df.group_by("user_id", "start_time")
+        df.group_by("user_id", "eff_start")
         .agg(
             pl.col("eff_end").max().alias("eff_end"),
             pl.col("day").first().alias("day"),
@@ -347,7 +410,7 @@ def extract_user_features(
             .otherwise(None)
             .alias("eff_lon"),
         )
-        .sort("user_id", "start_time")
+        .sort("user_id", "eff_start")
     )
 
     known = collapsed.filter(
@@ -362,7 +425,7 @@ def extract_user_features(
         .with_columns(
             (
                 pl.col("prev_geo_end").is_null()
-                | (pl.col("start_time") > pl.col("prev_geo_end"))
+                | (pl.col("eff_start") > pl.col("prev_geo_end"))
             )
             .cum_sum()
             .over("user_id")
@@ -370,7 +433,7 @@ def extract_user_features(
         )
         .group_by("user_id", "geo_ep_id")
         .agg(
-            (pl.col("eff_end").max() - pl.col("start_time").min())
+            (pl.col("eff_end").max() - pl.col("eff_start").min())
             .dt.total_seconds()
             .alias("geo_ep_sec")
         )
@@ -563,9 +626,19 @@ def extract_user_features(
             & (pl.col("prev_st") >= 0)
             & pl.col("eff_lat").is_not_null()
             & pl.col("prev_lat").is_not_null()
+            & (
+                ~(
+                    (pl.col("prev_end") <= exclude_window[0])
+                    & (pl.col("eff_start") >= exclude_window[1])
+                )
+                if (
+                    exclude_window is not None and exclude_window[0] < exclude_window[1]
+                )
+                else pl.lit(True)
+            )
         )
         .with_columns(
-            (pl.col("start_time") - pl.col("prev_end"))
+            (pl.col("eff_start") - pl.col("prev_end"))
             .dt.total_seconds()
             .alias("gap_sec"),
             (pl.col("station_id") != pl.col("prev_st")).alias("is_switch"),
@@ -623,7 +696,7 @@ def extract_user_features(
             pl.col("norm_station_entropy").fill_null(0.0),
             pl.col("top1_top2_distance_km").fill_null(0.0),
             pl.col("rog2_km").fill_null(0.0),
-            pl.col("work_offwork_km").fill_null(0.0),
+            pl.col("work_offwork_km").cast(pl.Float64),
             pl.when(pl.col("unique_stations").fill_null(0) > 1)
             .then(pl.col("radius_of_gyration_km").fill_null(0.0))
             .otherwise(0.0)
