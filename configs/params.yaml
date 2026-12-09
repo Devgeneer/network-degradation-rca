@@ -25,3 +25,17 @@ etl:
   shanghai_bounds:
     latitude: [30.6666666667, 31.8833333333]
     longitude: [120.85, 122.2]
+
+clustering:
+  sessions_path: data/processed/sessions.parquet
+  stations_path: data/processed/stations.parquet
+  output_dir: data/artifacts/clustering
+  metrics_path: reports/clustering_metrics.json
+  figures_dir: reports/figures/clustering
+  min_geo_events: 5
+  winsor_lower_quantile: 0.005
+  winsor_upper_quantile: 0.995
+  pca_variance: 0.90
+  candidate_k: [3, 4, 5, 6, 7]
+  min_cluster_share: 0.03
+  max_cluster_share: 0.50
