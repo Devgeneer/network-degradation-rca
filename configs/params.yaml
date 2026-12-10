@@ -39,3 +39,25 @@ clustering:
   candidate_k: [3, 4, 5, 6, 7]
   min_cluster_share: 0.03
   max_cluster_share: 0.50
+
+session_duration:
+  sessions_path: data/processed/sessions.parquet
+  stations_path: data/processed/stations.parquet
+  output_dir: data/artifacts/session_duration
+  metrics_path: reports/session_duration_metrics.json
+  figures_dir: reports/figures/session_duration
+  cluster_k: 5
+  cluster_min_geo_events: 5
+  long_session_quantile: 0.90
+  demo_sample_size: 200
+  eb_prior_strength: 3.0
+  lgbm_learning_rate: 0.07
+  lgbm_num_leaves: 63
+  lgbm_max_bin: 127
+  lgbm_min_child_samples: 150
+  lgbm_max_rounds: 900
+  lgbm_early_stopping: 50
+  catboost_iterations: 400
+  catboost_depth: 6
+  catboost_learning_rate: 0.12
+
