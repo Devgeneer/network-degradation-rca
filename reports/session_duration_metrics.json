@@ -1,0 +1,39 @@
+{
+  "task": "session_duration",
+  "target": "duration_sec",
+  "unit": "seconds",
+  "baseline": {
+    "val": {
+      "mae": 2069.314431121053,
+      "medae": 712.0,
+      "coverage": 0.0005374899220639613
+    },
+    "test": {
+      "mae": 2187.273333551857,
+      "medae": 749.5,
+      "coverage": 0.000405179376096602
+    },
+    "global_median": 719.0
+  },
+  "catboost_p50_p90": {
+    "val": {
+      "mae": 1753.3274909345005,
+      "medae": 652.030316936818,
+      "coverage": 0.3907058712073609,
+      "improvement_pct": 15.2701269287223
+    },
+    "test": {
+      "mae": 1870.6860820241322,
+      "medae": 719.6159253705682,
+      "coverage": 0.3782190135657697,
+      "improvement_pct": 14.474059856690467
+    },
+    "monotonicity_violations": {
+      "val": 0.0034588829876705997,
+      "test": 0.002723351716640307
+    }
+  },
+  "train_size": 2710382,
+  "val_size": 1034438,
+  "test_size": 1098279
+}
