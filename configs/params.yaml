@@ -1,31 +1,33 @@
 common:
   seed: 42
   splits:
-    train_start: "2014-06-01T00:00:00"
-    train_end: "2014-10-01T00:00:00"
-    val_end: "2014-11-01T00:00:00"
-    test_end: "2014-12-01T00:00:00"
-    blackout_start: "2014-10-11T23:00:00"
-    blackout_end: "2014-10-12T23:00:00"
-    right_censor_start: "2014-11-30T21:00:00"
+    train_start: '2014-06-01T00:00:00'
+    train_end: '2014-10-01T00:00:00'
+    val_end: '2014-11-01T00:00:00'
+    test_end: '2014-12-01T00:00:00'
+    blackout_start: '2014-10-11T23:00:00'
+    blackout_end: '2014-10-12T23:00:00'
+    right_censor_start: '2014-11-30T21:00:00'
   artifacts_dir: data/artifacts
   reports_dir: reports
-
 etl:
   raw_dir: data/raw
   processed_dir: data/processed
   report_path: reports/etl_report.json
   expected_files: 12
-  data_start: "2014-06-01T00:00:00"
-  data_end: "2014-12-01T00:00:00"
-  train_end: "2014-10-01T00:00:00"
-  blackout_start: "2014-10-11T23:00:00"
-  blackout_end: "2014-10-12T23:00:00"
-  right_censor_start: "2014-11-30T21:00:00"
+  data_start: '2014-06-01T00:00:00'
+  data_end: '2014-12-01T00:00:00'
+  train_end: '2014-10-01T00:00:00'
+  blackout_start: '2014-10-11T23:00:00'
+  blackout_end: '2014-10-12T23:00:00'
+  right_censor_start: '2014-11-30T21:00:00'
   shanghai_bounds:
-    latitude: [30.6666666667, 31.8833333333]
-    longitude: [120.85, 122.2]
-
+    latitude:
+    - 30.6666666667
+    - 31.8833333333
+    longitude:
+    - 120.85
+    - 122.2
 clustering:
   sessions_path: data/processed/sessions.parquet
   stations_path: data/processed/stations.parquet
@@ -35,7 +37,50 @@ clustering:
   min_geo_events: 5
   winsor_lower_quantile: 0.005
   winsor_upper_quantile: 0.995
-  pca_variance: 0.90
-  candidate_k: [3, 4, 5, 6, 7]
+  pca_variance: 0.9
+  candidate_k:
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
   min_cluster_share: 0.03
-  max_cluster_share: 0.50
+  max_cluster_share: 0.5
+session_duration:
+  target: duration_sec
+  unit: seconds
+  features:
+  - hour
+  - dayofweek
+  - day
+  - month_num
+  - user_prev_count
+  - user_prev_mean_dur
+  - user_prev_last_dur
+  - station_prev_count
+  - station_prev_mean_dur
+  - station_prev_last_dur
+  cat_features:
+  - station_id
+  exclude_from_train:
+  - is_right_edge
+  - is_cut_0659
+  - is_cut_2259
+  - is_max_duration
+  suspicious_user_id:
+  - 85f5f38587177e9570bc3ee4387e8bd0
+  - 8beb0e31a1049cc475c859642d85ffa9
+  - a2d1ce7472397e10ef29c9c1338956d0
+  - a9ffeabe92d63f9869ca105ba745f4d5
+  model:
+    iterations: 500
+    depth: 4
+    learning_rate: 0.1
+    early_stopping_rounds: 50
+    random_seed: 42
+    max_bin: 128
+  quantiles:
+  - 0.5
+  - 0.9
+  monotonicity_fix: np.maximum(p90, p50)
+  train_sample_size: 2710382
