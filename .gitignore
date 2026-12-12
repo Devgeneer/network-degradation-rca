@@ -256,5 +256,7 @@ artifacts/*
 
 # OS
 .DS_Store
-Thumbs.dbnotebooks/catboost_info/
+Thumbs.db
+
+# CatBoost
 catboost_info/
