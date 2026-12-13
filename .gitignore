@@ -257,3 +257,6 @@ artifacts/*
 # OS
 .DS_Store
 Thumbs.db
+
+# CatBoost
+catboost_info/
