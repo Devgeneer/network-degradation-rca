@@ -270,14 +270,33 @@ def test_cold_user_abstains_and_incident_dedup_and_collective_three_way() -> Non
     )
     assert cold_row["kinematic_score"] > 100.0
 
-    # Дедупликация до 1 инцидента на (user_id, day_bin) + калибровка порога
-    thr = calibrate_incident_threshold(
+    # Нулевой floor-бюджет (10 * 2 / 1000 = 0.02 -> 0) даёт бесконечный порог,
+    # а бюджет 500 user-days * 2 / 1000 = 1 -> ровно 1 инцидент.
+    assert calibrate_incident_threshold(
         scored, "kinematic_score", active_users_days=10.0, dedup_unit="day"
+    ) == float("inf")
+    thr = calibrate_incident_threshold(
+        scored, "kinematic_score", active_users_days=500.0, dedup_unit="day"
     )
     incs = deduplicate_user_incidents(
         scored, "kinematic_score", thr, channel_name="kinematic", dedup_unit="day"
     )
     assert len(incs) == 1
+
+    # Одночасовой онлайн-вызов (11:00..12:00) прогревает 10:00 и всё равно ловит отказ!
+    h_1h, out_1h = detect_collective_network_events(
+        sess,
+        topo,
+        datetime(2014, 6, 1),
+        datetime(2014, 7, 1),
+        datetime(2014, 7, 2, 11, 0),
+        datetime(2014, 7, 2, 12, 0),
+        local_min_lam_2h=8.0,
+        local_fdr_alpha=0.05,
+        local_poisson_p_max=5e-4,
+    )
+    assert len(h_1h) == 1
+    assert out_1h["station_id"].to_list() == [0]
 
     # Коллективный слой: 2 июля 10–12ч ловится отказ БС 0 + переток на БС 1!
     hourly, outages = detect_collective_network_events(
@@ -559,3 +578,257 @@ def test_same_station_night_observation_and_causal_blackout_stability() -> None:
         "collector_blackout",
     ]
     assert h_2hr["is_collector_blackout_retro"].to_list() == [True, True]
+
+
+def test_round2_review_fixes_del_fallback_blackouts_overlap_src_route_and_warmup() -> (
+    None
+):
+    # 1. Вырожденные (коллинеарные) станции -> резервный k-NN граф не пуст
+    collinear = pl.DataFrame(
+        {
+            "station_id": pl.Series([0, 1, 2, 3], dtype=pl.Int32),
+            "latitude": [31.20, 31.20, 31.20, 31.20],
+            "longitude": [121.40, 121.41, 121.42, 121.43],
+            "is_valid_shanghai_coord": [True, True, True, True],
+        }
+    )
+    topo_col = build_station_topology(collinear, k_nn=2)
+    assert len(topo_col.voronoi_edges) > 0
+
+    topo = build_station_topology(_make_stations(), k_nn=3)
+
+    # 2. Раздельные blackout через is_collection_blackout не сливаются в min/max
+    # 3. Открытая сессия после батча сбрасывается через blackout (last_st == -1)
+    # 4. Одновременный батч после паузы > 1ч получает n_switches_1h == 0
+    # 5. A->B->C при открытой A сохраняет prev_st=B, station_id=C, overlap_source_st=A
+    sess = pl.DataFrame(
+        {
+            "user_id": [
+                # Два раздельных сбоя 1 и 5 сентября + нормальный переход 3 сентября
+                "u_sep_blk",
+                "u_sep_blk",
+                "u_sep_blk",
+                "u_sep_blk",
+                # Одновременный батч до сбоя (открыт до 6 сент) -> старт после сбоя
+                "u_sim_blk",
+                "u_sim_blk",
+                "u_sim_blk",
+                # Переход 0->1 в 10:00, пауза 2ч, затем батч (0, 3) в 12:30
+                "u_stale_q",
+                "u_stale_q",
+                "u_stale_q",
+                "u_stale_q",
+                # A=0 открыта [10:00..11:00], B=1 [10:05..10:06], C=3 [10:10..10:15]
+                "u_abc",
+                "u_abc",
+                "u_abc",
+            ],
+            "start_time": [
+                datetime(2014, 9, 1, 10, 0),
+                datetime(2014, 9, 3, 10, 0),
+                datetime(2014, 9, 3, 10, 5),
+                datetime(2014, 9, 5, 10, 0),
+                datetime(2014, 9, 1, 9, 0),
+                datetime(2014, 9, 1, 9, 0),
+                datetime(2014, 9, 2, 9, 0),
+                datetime(2014, 9, 3, 10, 0),
+                datetime(2014, 9, 3, 10, 5),
+                datetime(2014, 9, 3, 12, 30),
+                datetime(2014, 9, 3, 12, 30),
+                datetime(2014, 9, 4, 10, 0),
+                datetime(2014, 9, 4, 10, 5),
+                datetime(2014, 9, 4, 10, 10),
+            ],
+            "end_time": [
+                datetime(2014, 9, 1, 10, 5),
+                datetime(2014, 9, 3, 10, 2),
+                datetime(2014, 9, 3, 10, 10),
+                datetime(2014, 9, 5, 10, 5),
+                datetime(2014, 9, 6, 9, 0),
+                datetime(2014, 9, 6, 9, 0),
+                datetime(2014, 9, 2, 9, 10),
+                datetime(2014, 9, 3, 10, 2),
+                datetime(2014, 9, 3, 10, 7),
+                datetime(2014, 9, 3, 12, 35),
+                datetime(2014, 9, 3, 12, 35),
+                datetime(2014, 9, 4, 11, 0),
+                datetime(2014, 9, 4, 10, 6),
+                datetime(2014, 9, 4, 10, 15),
+            ],
+            "station_id": pl.Series(
+                [0, 0, 1, 0, 0, 3, 4, 0, 1, 0, 3, 0, 1, 3], dtype=pl.Int32
+            ),
+            "is_collection_blackout": [
+                True,
+                False,
+                False,
+                True,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+            ],
+        }
+    )
+    tr = replay_causal_transitions(sess, topo, blackout_window=None)
+
+    # 2. Переход 3 сентября между двумя сбоями СОХРАНЁН
+    assert (
+        tr.filter(
+            (pl.col("user_id") == "u_sep_blk") & (pl.col("event_kind") == "transition")
+        ).height
+        == 1
+    )
+
+    # 3. После сбоя 1 сент открытая сессия от батча сброшена -> 0 перекрытий 2 сент
+    assert (
+        tr.filter(
+            (pl.col("user_id") == "u_sim_blk")
+            & (pl.col("start_time") >= datetime(2014, 9, 2))
+            & (pl.col("overlap_excess_km") > 0.0)
+        ).height
+        == 0
+    )
+
+    # 4. Батч в 12:30 (спустя >2ч) имеет n_switches_1h == 0
+    stale_sim = tr.filter(
+        (pl.col("user_id") == "u_stale_q")
+        & (pl.col("event_kind") == "simultaneous_multi_bs")
+    ).row(0, named=True)
+    assert stale_sim["n_switches_1h"] == 0
+
+    # 5. A=0 -> B=1 -> C=3 при открытой A=0: overlap_source_st == 0, prev_st == 1
+    abc_tr = tr.filter(
+        (pl.col("user_id") == "u_abc") & (pl.col("station_id") == 3)
+    ).row(0, named=True)
+    assert abc_tr["prev_st"] == 1
+    assert abc_tr["overlap_source_st"] == 0
+    assert abc_tr["overlap_excess_km"] > 5.0
+
+    # 6. Незавершённый предшественник вне ref + все 6 корзин h4 нормированы к 1.0
+    # 7. Новый переход между знакомыми БС (d_nearest == 0) -> spatial_route_score > 0
+    hist_rows: list[tuple[str, datetime, datetime, int]] = []
+    for d in range(1, 15):
+        # Знакомы 0 и 3 по отдельности (0 -> 1 и 3 -> 4), но НИКОГДА 0 -> 3!
+        t0 = datetime(2014, 6, d, 10, 0)
+        hist_rows.append(("u_route", t0, t0 + timedelta(minutes=2), 0))
+        hist_rows.append(
+            ("u_route", t0 + timedelta(minutes=5), t0 + timedelta(minutes=7), 1)
+        )
+        t3 = datetime(2014, 6, d, 16, 0)
+        hist_rows.append(("u_route", t3, t3 + timedelta(minutes=2), 3))
+        hist_rows.append(
+            ("u_route", t3 + timedelta(minutes=5), t3 + timedelta(minutes=7), 4)
+        )
+    # Незавершённый предшественник A=0 [23:50..00:30] -> B=3 [23:55..23:58]
+    hist_rows.append(
+        ("u_open_prev", datetime(2014, 6, 30, 23, 50), datetime(2014, 7, 1, 0, 30), 0)
+    )
+    hist_rows.append(
+        ("u_open_prev", datetime(2014, 6, 30, 23, 55), datetime(2014, 6, 30, 23, 58), 3)
+    )
+    # В июле: переход 0 -> 3 между ДВУМЯ ЗНАКОМЫМИ станциями!
+    hist_rows.append(
+        ("u_route", datetime(2014, 7, 1, 12, 0), datetime(2014, 7, 1, 12, 2), 0)
+    )
+    hist_rows.append(
+        ("u_route", datetime(2014, 7, 1, 12, 5), datetime(2014, 7, 1, 12, 10), 3)
+    )
+    sess_h = pl.DataFrame(
+        hist_rows,
+        schema={
+            "user_id": pl.String,
+            "start_time": pl.Datetime("us"),
+            "end_time": pl.Datetime("us"),
+            "station_id": pl.Int32,
+        },
+        orient="row",
+    )
+    tr_h = replay_causal_transitions(sess_h, topo, blackout_window=None)
+    ref_h = fit_anomaly_reference(
+        sess_h, tr_h, topo, datetime(2014, 6, 1), datetime(2014, 7, 1)
+    )
+    # u_open_prev не попал в g_pair (0 -> 3)
+    assert ref_h.g_pair.filter(
+        (pl.col("prev_st") == 0) & (pl.col("station_id") == 3)
+    ).is_empty()
+    # Все 6 h4 корзин для БС 0 суммируются ровно к 1.0
+    st0_h4 = ref_h.st_h4_prob.filter(pl.col("station_id") == 0)
+    assert len(st0_h4) == 6
+    assert float(st0_h4["p_h4_st"].sum()) == pytest.approx(1.0, rel=1e-12)
+
+    # Знакомый переход 4 -> 0 получает 0, а новый переход 0 -> 3 между знакомыми БС
+    # (d_nearest == 0) получает spatial_route_score > 1.0!
+    sc_h = score_transitions(
+        tr_h.filter(
+            (pl.col("user_id") == "u_route")
+            & (pl.col("start_time") >= datetime(2014, 7, 1))
+            & (pl.col("event_kind") == "transition")
+        ),
+        ref_h,
+        topo,
+    )
+    row_4_0 = sc_h.filter((pl.col("prev_st") == 4) & (pl.col("station_id") == 0)).row(
+        0, named=True
+    )
+    row_0_3 = sc_h.filter((pl.col("prev_st") == 0) & (pl.col("station_id") == 3)).row(
+        0, named=True
+    )
+    assert row_4_0["spatial_route_score"] == pytest.approx(0.0)
+    assert row_0_3["d_nearest_known_km"] == pytest.approx(0.0)
+    assert row_0_3["spatial_route_score"] > 1.0
+
+    # 8. dedup_unit="hour" без hr_bin создаёт hr_bin; невалидный -> ValueError
+    no_bins = sc_h.drop("hr_bin", "day_bin")
+    assert (
+        len(
+            deduplicate_user_incidents(
+                no_bins,
+                "spatial_route_score",
+                0.5,
+                channel_name="spatial",
+                dedup_unit="hour",
+            )
+        )
+        == 1
+    )
+    with pytest.raises(ValueError, match="Unsupported dedup_unit"):
+        deduplicate_user_incidents(
+            no_bins, "spatial_route_score", 0.5, channel_name="x", dedup_unit="week"
+        )
+
+    # 9. Перекрытие eval_start < ref_end отклоняется
+    with pytest.raises(ValueError, match="must be >= ref_end"):
+        detect_collective_network_events(
+            sess_h,
+            topo,
+            datetime(2014, 6, 1),
+            datetime(2014, 7, 1),
+            datetime(2014, 6, 25),
+            datetime(2014, 7, 2),
+        )
+
+    # 10. spill_fraction == 0.0 возвращает рано без поиска дальних целей
+    inj0 = inject_raw_cell_outage(
+        sess_h.with_columns(
+            pl.lit(31.2).alias("latitude"), pl.lit(121.4).alias("longitude")
+        ),
+        topo_col,
+        frozenset(),
+        target_station=0,
+        outage_start=datetime(2014, 7, 1, 12, 0),
+        duration_hours=1,
+        drop_fraction=1.0,
+        spill_fraction=0.0,
+        policy="distant_overshoot",
+    )
+    assert inj0.filter(
+        (pl.col("station_id") == 0)
+        & (pl.col("start_time") >= datetime(2014, 7, 1, 12, 0))
+    ).is_empty()
