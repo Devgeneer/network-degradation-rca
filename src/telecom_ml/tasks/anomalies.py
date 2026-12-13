@@ -16,6 +16,10 @@ from sklearn.neighbors import BallTree
 
 EARTH_RADIUS_KM = 6371.0
 TIME_ORIGIN = datetime(2014, 6, 1, 0, 0, 0)
+DEFAULT_BLACKOUT_WINDOW: tuple[datetime, datetime] = (
+    datetime(2014, 10, 11, 23, 0, 0),
+    datetime(2014, 10, 12, 23, 0, 0),
+)
 
 ML_COMPARISON_FEATURES: tuple[str, ...] = (
     "log_adj_dist",
@@ -154,15 +158,25 @@ def build_station_topology(
                     vor_edges.add((u, v))
                     vor_edges.add((v, u))
 
-        # Точная нормировка P_spatial(B | A) = exp(-d/decay) / Z_A по всем B != A
-        # Батчи по строкам матрицы xy_km гарантируют sum(P_spatial) == 1.0.
+        # Точная нормировка P_spatial(B | A) = exp(-d_hav/decay) / Z_A по всем B != A
+        # Используем ту же haversine-метрику, что и в числителе score_transitions.
         norm_const = {}
         batch = 512
         inv_decay = -1.0 / max(spatial_decay_km, 0.5)
+        lats_rad = np.radians(lats)
+        lons_rad = np.radians(lons)
+        cos_all = np.cos(lats_rad)
         for start_i in range(0, n_st, batch):
             end_i = min(start_i + batch, n_st)
-            diff = xy_km[start_i:end_i, None, :] - xy_km[None, :, :]
-            dist_mat = np.sqrt(np.sum(diff * diff, axis=2))
+            sin_dlat = np.sin(0.5 * (lats_rad[None, :] - lats_rad[start_i:end_i, None]))
+            sin_dlon = np.sin(0.5 * (lons_rad[None, :] - lons_rad[start_i:end_i, None]))
+            h_mat = np.clip(
+                sin_dlat * sin_dlat
+                + cos_all[start_i:end_i, None] * cos_all[None, :] * sin_dlon * sin_dlon,
+                0.0,
+                1.0,
+            )
+            dist_mat = 2.0 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(h_mat))
             weights = np.exp(inv_decay * dist_mat)
             # Обнуляем диагональ (B != A)
             rows_local = np.arange(end_i - start_i)
@@ -196,27 +210,32 @@ def replay_causal_transitions(
     sessions: pl.DataFrame | pl.LazyFrame,
     topology: StationTopology,
     *,
-    blackout_window: tuple[datetime, datetime] | None = None,
+    blackout_window: tuple[datetime, datetime] | None = DEFAULT_BLACKOUT_WINDOW,
     coverage_factor: float = 1.2,
     dt_jitter_sec: float = 30.0,
     return_horizon_sec: int = 1800,
 ) -> pl.DataFrame:
-    """Строго каузальный event-time реплей переходов, перекрытий и осцилляций.
+    """Строго каузальный event-time реплей переходов, перекрытий и наблюдений.
 
     Гарантии:
     - Равные `(user_id, start_time)` объединяются как неупорядоченный батч без
       сортировки по будущему `end_time` и без использования ETL-флага
-      `is_simultaneous_start`. Разные валидные станции в одном батче фиксируются
-      в канале перекрытий (`sim_conflict_km`), а цепочка переходов разрывается.
+      `is_simultaneous_start`. В батче проверяются все пары «новая–новая» и
+      «открытая–новая» по максимальному превышению покрытия (`overlap_excess_km`),
+      все валидные открытые сессии сохраняются в heap, а цепочка разрывается.
     - Все активные открытые сессии хранятся в min-heap и закрываются строго при
-      `end_time <= start_time`, фиксируя перекрытия с любой активной станцией.
+      `end_time <= start_time`, выбирая пару с максимальным `overlap_excess_km`.
     - `station_id == -1`, 33 станции вне Шанхая и окно сбоя сбора `blackout_window`
-      разрывают цепочку переходов и сбрасывают скользящие очереди.
-    - Повторы на той же станции не считаются сменой локации.
+      (по умолчанию `2014-10-11 23:00`..`2014-10-12 23:00` или диапазоны из
+      `is_collection_blackout`) разрывают цепочку и очищают очереди `sw_q`/`st_q`.
+    - Повторы на той же станции сохраняются как `event_kind == "observation"`
+      (не засчитываются как смена и не обучают Markov, но оцениваются временным
+      каналом).
     - Ретроспективный возврат `A -> B+ -> A` отмечается строго в момент возврата `A`.
     """
     schema_out: dict[str, Any] = {
         "user_id": pl.String,
+        "prev_t_s": pl.Int64,
         "t_s": pl.Int64,
         "t_e": pl.Int64,
         "prev_st": pl.Int32,
@@ -240,9 +259,10 @@ def replay_causal_transitions(
         "is_rollover_window": pl.Int8,
         "event_kind": pl.String,
     }
-    raw = sessions.collect() if isinstance(sessions, pl.LazyFrame) else sessions
-    if raw.is_empty():
+
+    def _empty_replay() -> pl.DataFrame:
         return pl.DataFrame(schema=schema_out).with_columns(
+            pl.lit(None, dtype=pl.Datetime("us")).alias("prev_start_time"),
             pl.lit(None, dtype=pl.Datetime("us")).alias("start_time"),
             pl.lit(None, dtype=pl.Int8).alias("hour"),
             pl.lit(None, dtype=pl.Int8).alias("h4"),
@@ -250,25 +270,37 @@ def replay_causal_transitions(
             pl.lit(None, dtype=pl.Datetime("us")).alias("hr_bin"),
         )
 
+    raw = sessions.collect() if isinstance(sessions, pl.LazyFrame) else sessions
+    if raw.is_empty():
+        return _empty_replay()
+
     valid_ids_list = topology.valid_st_ids.tolist()
     has_blk_col = "is_collection_blackout" in raw.columns
-    blk_s_int = (
-        int((blackout_window[0] - TIME_ORIGIN).total_seconds())
-        if blackout_window is not None
-        else None
-    )
-    blk_e_int = (
-        int((blackout_window[1] - TIME_ORIGIN).total_seconds())
-        if blackout_window is not None
-        else None
-    )
 
+    blk_spans: list[tuple[int, int]] = []
     if blackout_window is not None:
+        blk_spans.append(
+            (
+                int((blackout_window[0] - TIME_ORIGIN).total_seconds()),
+                int((blackout_window[1] - TIME_ORIGIN).total_seconds()),
+            )
+        )
         blk_expr = (pl.col("start_time") >= blackout_window[0]) & (
             pl.col("start_time") < blackout_window[1]
         )
     elif has_blk_col:
         blk_expr = pl.col("is_collection_blackout").fill_null(False)
+        blk_rows = raw.filter(blk_expr).select("start_time", "end_time")
+        if not blk_rows.is_empty():
+            min_b = blk_rows["start_time"].min()
+            max_b = blk_rows["start_time"].max()
+            if isinstance(min_b, datetime) and isinstance(max_b, datetime):
+                blk_spans.append(
+                    (
+                        int((min_b - TIME_ORIGIN).total_seconds()),
+                        int((max_b - TIME_ORIGIN).total_seconds()) + 1,
+                    )
+                )
     else:
         blk_expr = pl.lit(False)
 
@@ -316,6 +348,45 @@ def replay_causal_transitions(
     r_map = topology.r_local_map
     vor_edges = topology.voronoi_edges
 
+    def _best_overlap_pair(
+        new_sts: list[int],
+        open_cnts: dict[int, int],
+    ) -> tuple[int, int, float, float, float]:
+        """Возвращает (sa, sb, dist_km, r_sum, ov_exc) с макс. (ov_exc, dist_km)."""
+        best_sa = -1
+        best_sb = -1
+        best_d = 0.0
+        best_r = 0.0
+        best_exc = -1.0
+        n_new = len(new_sts)
+        for a_i in range(n_new):
+            sa = new_sts[a_i]
+            la_a, lo_a = coord_map[sa]
+            ra = r_map[sa]
+            for b_i in range(a_i + 1, n_new):
+                sb = new_sts[b_i]
+                d_ab = haversine_scalar(la_a, lo_a, *coord_map[sb])
+                r_ab = ra + r_map[sb]
+                exc_ab = max(0.0, d_ab - coverage_factor * r_ab)
+                if (exc_ab, d_ab) > (best_exc, best_d):
+                    best_sa, best_sb = sa, sb
+                    best_d, best_r, best_exc = d_ab, r_ab, exc_ab
+        for ost in open_cnts:
+            la_o, lo_o = coord_map[ost]
+            ro = r_map[ost]
+            for sb in new_sts:
+                if ost == sb:
+                    continue
+                d_ob = haversine_scalar(la_o, lo_o, *coord_map[sb])
+                r_ob = ro + r_map[sb]
+                exc_ob = max(0.0, d_ob - coverage_factor * r_ob)
+                if (exc_ob, d_ob) > (best_exc, best_d):
+                    best_sa, best_sb = ost, sb
+                    best_d, best_r, best_exc = d_ob, r_ob, exc_ob
+        if best_exc < 0.0:
+            return -1, -1, 0.0, 0.0, 0.0
+        return best_sa, best_sb, best_d, best_r, best_exc
+
     out_rows: list[tuple[Any, ...]] = []
     n_tot = len(u_col)
     i = 0
@@ -348,13 +419,9 @@ def replay_causal_transitions(
                 if open_counts[closed_st] <= 0:
                     del open_counts[closed_st]
 
-            # Проверка пересечения окна блэкаута
-            crossed_blk = (
-                blk_s_int is not None
-                and blk_e_int is not None
-                and last_ts >= 0
-                and last_ts < blk_s_int
-                and ts >= blk_e_int
+            # Проверка пересечения окна блэкаута (даже если внутри сбоя 0 записей)
+            crossed_blk = last_st >= 0 and any(
+                last_ts < b_e and ts >= b_s for b_s, b_e in blk_spans
             )
             if is_blk or crossed_blk:
                 open_heap.clear()
@@ -366,42 +433,33 @@ def replay_causal_transitions(
                 if is_blk:
                     continue
 
-            # Анализ неупорядоченного батча равных стартов
             valid_in_batch = sorted({int(x) for x in sts_raw if int(x) >= 0})
             has_invalid_in_batch = any(int(x) < 0 for x in sts_raw)
+            sod = ts % 86400
 
-            # Одновременный старт на 2+ разных валидных станциях (неупорядоченный батч)
+            # Ветка A: одновременный старт на 2+ разных валидных БС
             if len(valid_in_batch) >= 2:
-                max_sim_km = 0.0
-                best_pair = (valid_in_batch[0], valid_in_batch[1])
-                for a_i in range(len(valid_in_batch)):
-                    for b_i in range(a_i + 1, len(valid_in_batch)):
-                        sa, sb = valid_in_batch[a_i], valid_in_batch[b_i]
-                        d_ab = haversine_scalar(*coord_map[sa], *coord_map[sb])
-                        if d_ab > max_sim_km:
-                            max_sim_km = d_ab
-                            best_pair = (sa, sb)
-                sa, sb = best_pair
-                r_sum = r_map[sa] + r_map[sb]
-                ov_exc = max(0.0, max_sim_km - coverage_factor * r_sum)
-                sod = ts % 86400
+                sa, sb, best_d, best_r, best_exc = _best_overlap_pair(
+                    valid_in_batch, open_counts
+                )
                 out_rows.append(
                     (
                         uid,
+                        ts,
                         ts,
                         te_max,
                         sa,
                         sb,
                         0,
                         0,
-                        max_sim_km,
-                        ov_exc,
-                        r_sum,
+                        best_d,
+                        best_exc,
+                        best_r,
                         0.0,
                         0.0,
                         1 if (sa, sb) in vor_edges else 0,
-                        max_sim_km,
-                        ov_exc,
+                        best_d,
+                        best_exc,
                         1,
                         len(sw_q),
                         0,
@@ -412,21 +470,94 @@ def replay_causal_transitions(
                         "simultaneous_multi_bs",
                     )
                 )
-                # Добавляем активные сессии батча в heap, но разрываем цепочку переходов
                 for st_v, te_v in zip(sts_raw, tes_raw, strict=True):
-                    if int(st_v) >= 0 and int(te_v) > ts:
-                        heapq.heappush(open_heap, (int(te_v), int(st_v)))
-                        open_counts[int(st_v)] += 1
+                    st_i, te_i = int(st_v), int(te_v)
+                    if st_i >= 0 and te_i > ts:
+                        heapq.heappush(open_heap, (te_i, st_i))
+                        open_counts[st_i] += 1
                 last_st = last_ts = last_te = -1
+                sw_q.clear()
+                st_q.clear()
                 run_hist.clear()
                 continue
 
+            # Ветка B: батч содержит неизвестную (-1) / невалидную БС
             if has_invalid_in_batch or not valid_in_batch:
-                # Разрыв цепочки из-за неизвестной (-1) или невалидной БС
+                if len(valid_in_batch) == 1:
+                    st_v1 = valid_in_batch[0]
+                    sa, sb, best_d, best_r, best_exc = _best_overlap_pair(
+                        [st_v1], open_counts
+                    )
+                    if sa >= 0 and best_exc > 0.0:
+                        out_rows.append(
+                            (
+                                uid,
+                                ts,
+                                ts,
+                                te_max,
+                                sa,
+                                sb,
+                                0,
+                                0,
+                                best_d,
+                                best_exc,
+                                best_r,
+                                0.0,
+                                0.0,
+                                1 if (sa, sb) in vor_edges else 0,
+                                best_d,
+                                best_exc,
+                                0,
+                                0,
+                                0,
+                                1,
+                                0,
+                                0.0,
+                                _is_rollover_minute(sod),
+                                "active_overlap_only",
+                            )
+                        )
+                    else:
+                        out_rows.append(
+                            (
+                                uid,
+                                ts,
+                                ts,
+                                te_max,
+                                st_v1,
+                                st_v1,
+                                0,
+                                0,
+                                0.0,
+                                0.0,
+                                2.0 * r_map[st_v1],
+                                0.0,
+                                0.0,
+                                0,
+                                0.0,
+                                0.0,
+                                0,
+                                0,
+                                0,
+                                1,
+                                0,
+                                0.0,
+                                _is_rollover_minute(sod),
+                                "observation",
+                            )
+                        )
+                    for st_v, te_v in zip(sts_raw, tes_raw, strict=True):
+                        st_i, te_i = int(st_v), int(te_v)
+                        if st_i >= 0 and te_i > ts:
+                            heapq.heappush(open_heap, (te_i, st_i))
+                            open_counts[st_i] += 1
                 last_st = last_ts = last_te = -1
+                sw_q.clear()
+                st_q.clear()
                 run_hist.clear()
                 continue
 
+            # Ветка C: одиночная валидная станция st_id
             st_id = valid_in_batch[0]
             cutoff_1h = ts - 3600
             while sw_q and sw_q[0][0] < cutoff_1h:
@@ -435,39 +566,27 @@ def replay_causal_transitions(
                 st_q.popleft()
             st_q.append((ts, st_id))
 
-            # Проверяем ВСЕ активные открытые сессии на других валидных станциях
-            cur_lat, cur_lon = coord_map[st_id]
-            active_diff_km = 0.0
-            active_diff_st = -1
-            active_ov_exc = 0.0
-            if open_counts:
-                for ost in open_counts:
-                    if ost != st_id:
-                        d_o = haversine_scalar(*coord_map[ost], cur_lat, cur_lon)
-                        if d_o > active_diff_km:
-                            active_diff_km = d_o
-                            active_diff_st = ost
-                if active_diff_st >= 0:
-                    r_ov = r_map[active_diff_st] + r_map[st_id]
-                    active_ov_exc = max(0.0, active_diff_km - coverage_factor * r_ov)
+            # Поиск максимального скорректированного превышения среди всех открытых БС
+            ov_sa, _, active_diff_km, active_r_ov, active_ov_exc = _best_overlap_pair(
+                [st_id], open_counts
+            )
+            active_diff_st = ov_sa
 
-            if last_st == st_id:
-                # Повтор на той же БС: не смена, но фиксируем перекрытие с другой БС!
+            if last_st == st_id or last_st < 0:
                 if active_diff_st >= 0 and active_ov_exc > 0.0:
-                    sod = ts % 86400
-                    r_ov = r_map[active_diff_st] + r_map[st_id]
                     out_rows.append(
                         (
                             uid,
                             ts,
+                            ts,
                             te_max,
                             active_diff_st,
                             st_id,
-                            max(1, ts - last_ts),
-                            ts - last_te,
+                            max(0, ts - last_ts) if last_st >= 0 else 0,
+                            (ts - last_te) if last_st >= 0 else 0,
                             active_diff_km,
                             active_ov_exc,
-                            r_ov,
+                            active_r_ov,
                             0.0,
                             0.0,
                             1 if (active_diff_st, st_id) in vor_edges else 0,
@@ -483,100 +602,136 @@ def replay_causal_transitions(
                             "active_overlap_only",
                         )
                     )
-                if run_hist:
+                else:
+                    out_rows.append(
+                        (
+                            uid,
+                            ts,
+                            ts,
+                            te_max,
+                            st_id,
+                            st_id,
+                            max(0, ts - last_ts) if last_st >= 0 else 0,
+                            (ts - last_te) if last_st >= 0 else 0,
+                            0.0,
+                            0.0,
+                            2.0 * r_map[st_id],
+                            0.0,
+                            0.0,
+                            0,
+                            active_diff_km,
+                            active_ov_exc,
+                            0,
+                            len(sw_q),
+                            0,
+                            len({x[1] for x in st_q}),
+                            0,
+                            0.0,
+                            _is_rollover_minute(sod),
+                            "observation",
+                        )
+                    )
+                if last_st == st_id and run_hist:
                     f0, _, s0 = run_hist[-1]
                     run_hist[-1] = (f0, ts, s0)
-                last_ts = ts
-                last_te = max(last_te, te_max)
-                if te_max > ts:
-                    heapq.heappush(open_heap, (te_max, st_id))
-                    open_counts[st_id] += 1
+                    last_ts = ts
+                    last_te = max(last_te, te_max)
+                else:
+                    run_hist.append((ts, ts, st_id))
+                    if len(run_hist) > 5:
+                        run_hist.pop(0)
+                    last_st, last_ts, last_te = st_id, ts, te_max
+                for st_v, te_v in zip(sts_raw, tes_raw, strict=True):
+                    st_i, te_i = int(st_v), int(te_v)
+                    if st_i >= 0 and te_i > ts:
+                        heapq.heappush(open_heap, (te_i, st_i))
+                        open_counts[st_i] += 1
                 continue
 
-            if last_st >= 0:
-                dt_s = ts - last_ts
-                gap_s = ts - last_te
-                pla, plo = coord_map[last_st]
-                dist_km = haversine_scalar(pla, plo, cur_lat, cur_lon)
-                r_sum = r_map[last_st] + r_map[st_id]
-                adj_dist = max(0.0, dist_km - coverage_factor * r_sum)
-                v_raw = dist_km / max(dt_s / 3600.0, 1.0 / 3600.0)
-                v_adj = adj_dist / ((max(float(dt_s), 0.0) + dt_jitter_sec) / 3600.0)
-                is_vor = 1 if (last_st, st_id) in vor_edges else 0
+            # Переход last_st -> st_id (last_st >= 0 и last_st != st_id)
+            cur_lat, cur_lon = coord_map[st_id]
+            dt_s = ts - last_ts
+            gap_s = ts - last_te
+            pla, plo = coord_map[last_st]
+            dist_km = haversine_scalar(pla, plo, cur_lat, cur_lon)
+            r_sum = r_map[last_st] + r_map[st_id]
+            adj_dist = max(0.0, dist_km - coverage_factor * r_sum)
+            v_raw = dist_km / max(dt_s / 3600.0, 1.0 / 3600.0)
+            v_adj = adj_dist / ((max(float(dt_s), 0.0) + dt_jitter_sec) / 3600.0)
+            is_vor = 1 if (last_st, st_id) in vor_edges else 0
 
-                sw_q.append((ts, last_st, st_id))
-                n_sw_1h = len(sw_q)
-                n_uniq_1h = len({x[1] for x in st_q})
-                sw_list = list(sw_q)
-                n_rev_1h = sum(
-                    1
-                    for m in range(1, n_sw_1h)
-                    if sw_list[m][2] == sw_list[m - 1][1]
-                    and sw_list[m][1] == sw_list[m - 1][2]
+            sw_q.append((ts, last_st, st_id))
+            n_sw_1h = len(sw_q)
+            n_uniq_1h = len({x[1] for x in st_q})
+            sw_list = list(sw_q)
+            n_rev_1h = sum(
+                1
+                for m in range(1, n_sw_1h)
+                if sw_list[m][2] == sw_list[m - 1][1]
+                and sw_list[m][1] == sw_list[m - 1][2]
+            )
+
+            # Возврат A -> B+ -> A фиксируется строго в момент возврата на A
+            is_aba = 0
+            aba_km = 0.0
+            if len(run_hist) >= 2 and run_hist[-2][2] == st_id:
+                leave_a_ts = run_hist[-2][1]
+                if 0 < (ts - leave_a_ts) <= return_horizon_sec:
+                    is_aba = 1
+                    aba_km = dist_km
+
+            out_rows.append(
+                (
+                    uid,
+                    last_ts,
+                    ts,
+                    te_max,
+                    last_st,
+                    st_id,
+                    dt_s,
+                    gap_s,
+                    dist_km,
+                    adj_dist,
+                    r_sum,
+                    v_raw,
+                    v_adj,
+                    is_vor,
+                    active_diff_km,
+                    active_ov_exc,
+                    0,
+                    n_sw_1h,
+                    n_rev_1h,
+                    n_uniq_1h,
+                    is_aba,
+                    aba_km,
+                    _is_rollover_minute(sod),
+                    "transition",
                 )
-
-                # Возврат A -> B+ -> A фиксируется строго в момент возврата на A
-                is_aba = 0
-                aba_km = 0.0
-                if len(run_hist) >= 2 and run_hist[-2][2] == st_id:
-                    leave_a_ts = run_hist[-2][1]
-                    if 0 < (ts - leave_a_ts) <= return_horizon_sec:
-                        is_aba = 1
-                        aba_km = dist_km
-
-                sod = ts % 86400
-                out_rows.append(
-                    (
-                        uid,
-                        ts,
-                        te_max,
-                        last_st,
-                        st_id,
-                        dt_s,
-                        gap_s,
-                        dist_km,
-                        adj_dist,
-                        r_sum,
-                        v_raw,
-                        v_adj,
-                        is_vor,
-                        active_diff_km,
-                        active_ov_exc,
-                        0,
-                        n_sw_1h,
-                        n_rev_1h,
-                        n_uniq_1h,
-                        is_aba,
-                        aba_km,
-                        _is_rollover_minute(sod),
-                        "transition",
-                    )
-                )
+            )
 
             run_hist.append((ts, ts, st_id))
             if len(run_hist) > 5:
                 run_hist.pop(0)
             last_st, last_ts, last_te = st_id, ts, te_max
-            if te_max > ts:
-                heapq.heappush(open_heap, (te_max, st_id))
-                open_counts[st_id] += 1
+            for st_v, te_v in zip(sts_raw, tes_raw, strict=True):
+                st_i, te_i = int(st_v), int(te_v)
+                if st_i >= 0 and te_i > ts:
+                    heapq.heappush(open_heap, (te_i, st_i))
+                    open_counts[st_i] += 1
         i = j
 
     if not out_rows:
-        return pl.DataFrame(schema=schema_out).with_columns(
-            pl.lit(None, dtype=pl.Datetime("us")).alias("start_time"),
-            pl.lit(None, dtype=pl.Int8).alias("hour"),
-            pl.lit(None, dtype=pl.Int8).alias("h4"),
-            pl.lit(None, dtype=pl.Int8).alias("is_wknd"),
-            pl.lit(None, dtype=pl.Datetime("us")).alias("hr_bin"),
-        )
+        return _empty_replay()
 
     return (
         pl.DataFrame(out_rows, schema=schema_out, orient="row")
         .with_columns(
+            (pl.lit(TIME_ORIGIN) + pl.duration(seconds=pl.col("prev_t_s"))).alias(
+                "prev_start_time"
+            ),
             (pl.lit(TIME_ORIGIN) + pl.duration(seconds=pl.col("t_s"))).alias(
                 "start_time"
-            )
+            ),
         )
         .with_columns(
             pl.col("start_time").dt.hour().cast(pl.Int8).alias("hour"),
@@ -597,6 +752,21 @@ def _filter_exclude_windows(
     mask = pl.lit(True)
     for w0, w1 in exclude_windows:
         mask = mask & ~((pl.col(time_col) >= w0) & (pl.col(time_col) < w1))
+    return df.filter(mask)
+
+
+def _filter_exclude_transition_spans(
+    df: pl.DataFrame,
+    start_col: str,
+    end_col: str,
+    exclude_windows: list[tuple[datetime, datetime]] | None,
+) -> pl.DataFrame:
+    """Исключает переходы, начало, конец или отрезок которых пересекают exclude."""
+    if not exclude_windows:
+        return df
+    mask = pl.lit(True)
+    for w0, w1 in exclude_windows:
+        mask = mask & ~((pl.col(start_col) < w1) & (pl.col(end_col) >= w0))
     return df.filter(mask)
 
 
@@ -650,13 +820,23 @@ def fit_anomaly_reference(
     )
     ref_obs = _filter_exclude_windows(ref_obs, "start_time", exclude_windows)
 
-    ref_tr = transitions.filter(
+    # Исключаем переходы, если любая из двух сессий вышла за [ref_start, ref_end)
+    # или отрезок перехода пересекает исключённое окно (праздник / blackout).
+    prev_ts_expr = (
+        pl.col("prev_start_time")
+        if "prev_start_time" in transitions.columns
+        else (pl.col("start_time") - pl.duration(seconds=pl.col("dt_start_sec")))
+    )
+    ref_tr = transitions.with_columns(prev_ts_expr.alias("_prev_st_dt")).filter(
         (pl.col("event_kind") == "transition")
+        & (pl.col("_prev_st_dt") >= ref_start)
         & (pl.col("start_time") >= ref_start)
         & (pl.col("start_time") < ref_end)
         & ((pl.lit(TIME_ORIGIN) + pl.duration(seconds=pl.col("t_e"))) <= ref_end)
     )
-    ref_tr = _filter_exclude_windows(ref_tr, "start_time", exclude_windows)
+    ref_tr = _filter_exclude_transition_spans(
+        ref_tr, "_prev_st_dt", "start_time", exclude_windows
+    ).drop("_prev_st_dt")
 
     # 1. Эмпирический граф коротких хэндоверов + аудит БС и быстрых пар
     short_tr = ref_tr.filter(pl.col("dt_start_sec").is_between(1, emp_ho_max_dt_sec))
@@ -820,51 +1000,131 @@ def score_transitions(
     min_kinematic_adj_dist_km: float = 2.0,
     min_kinematic_dt_sec: int = 5,
 ) -> pl.DataFrame:
-    """Считает раздельные каузальные скоры по 4 каналам с явным статусом `abstain`."""
+    """Считает раздельные каузальные скоры по 5 каналам с явным статусом `abstain`."""
     if transitions.is_empty():
-        return transitions
+        return transitions.with_columns(
+            pl.lit(None, dtype=pl.Int8).alias("is_emp_nbr"),
+            pl.lit(None, dtype=pl.String).alias("station_pair_class"),
+            pl.lit(None, dtype=pl.UInt32).alias("u_ref_n"),
+            pl.lit(None, dtype=pl.UInt32).alias("u_st_n"),
+            pl.lit(None, dtype=pl.UInt32).alias("u_tw_n"),
+            pl.lit(None, dtype=pl.Float64).alias("p_h4_st"),
+            pl.lit(None, dtype=pl.Float64).alias("g_tw_p"),
+            pl.lit(None, dtype=pl.UInt32).alias("g_pair_n"),
+            pl.lit(None, dtype=pl.UInt32).alias("g_prev_n"),
+            pl.lit(None, dtype=pl.Float64).alias("h_src"),
+            pl.lit(None, dtype=pl.UInt32).alias("u_pair_n"),
+            pl.lit(None, dtype=pl.UInt32).alias("u_prev_n"),
+            pl.lit(None, dtype=pl.String).alias("history_status"),
+            pl.lit(None, dtype=pl.Float64).alias("d_nearest_known_km"),
+            pl.lit(None, dtype=pl.Float64).alias("cw_markov_nll"),
+            pl.lit(None, dtype=pl.Float64).alias("time_surp_vs_st"),
+            pl.lit(None, dtype=pl.Float64).alias("kinematic_score"),
+            pl.lit(None, dtype=pl.Float64).alias("overlap_score"),
+            pl.lit(None, dtype=pl.Float64).alias("oscillation_score"),
+            pl.lit(None, dtype=pl.Float64).alias("hop_spatial_surprise"),
+            pl.lit(None, dtype=pl.Float64).alias("temporal_context_score"),
+            pl.lit(None, dtype=pl.Date).alias("day_bin"),
+            pl.lit(None, dtype=pl.Float64).alias("log_adj_dist"),
+            pl.lit(None, dtype=pl.Float64).alias("log_v_adj"),
+            pl.lit(None, dtype=pl.Float64).alias("log_dt"),
+            pl.lit(None, dtype=pl.Float64).alias("log_active_diff"),
+            pl.lit(None, dtype=pl.Float64).alias("log_switches_1h"),
+            pl.lit(None, dtype=pl.Float64).alias("log_reversals_1h"),
+            pl.lit(None, dtype=pl.Float64).alias("log_d_nearest"),
+            pl.lit(None, dtype=pl.Float64).alias("spatial_route_score"),
+        )
 
-    prev_arr = transitions["prev_st"].to_numpy()
-    cur_arr = transitions["station_id"].to_numpy()
-    emp_nbr = np.array(
+    prev_in = transitions["prev_st"].to_numpy()
+    cur_in = transitions["station_id"].to_numpy()
+    emp_nbr_in = np.array(
         [
             1 if (int(a), int(b)) in ref.emp_nbr_pairs else 0
-            for a, b in zip(prev_arr, cur_arr, strict=True)
+            for a, b in zip(prev_in, cur_in, strict=True)
         ],
         dtype=np.int8,
     )
-    st_cls_prev = [ref.station_classes.get(int(a), "normal") for a in prev_arr]
-    st_cls_cur = [ref.station_classes.get(int(b), "normal") for b in cur_arr]
-    pair_st_class = [
+    pair_st_class_in = [
         "suspected_footprint_mismatch"
         if (
-            "suspected_footprint_mismatch" in (ca, cb)
+            "suspected_footprint_mismatch"
+            in (
+                ref.station_classes.get(int(a), "normal"),
+                ref.station_classes.get(int(b), "normal"),
+            )
             or (int(a), int(b)) in ref.recurring_fast_pairs
         )
         else (
             "corridor_or_overshoot"
-            if ("corridor_or_overshoot" in (ca, cb))
+            if (
+                "corridor_or_overshoot"
+                in (
+                    ref.station_classes.get(int(a), "normal"),
+                    ref.station_classes.get(int(b), "normal"),
+                )
+            )
             else "normal"
         )
-        for a, b, ca, cb in zip(prev_arr, cur_arr, st_cls_prev, st_cls_cur, strict=True)
+        for a, b in zip(prev_in, cur_in, strict=True)
     ]
 
+    # Сохраняем порядок строк через maintain_order="left" и после join читаем
+    # ВСЕ массивы исключительно из `e` (исключая позиционное смешение).
     e = (
         transitions.with_columns(
-            pl.Series("is_emp_nbr", emp_nbr, dtype=pl.Int8),
-            pl.Series("station_pair_class", pair_st_class, dtype=pl.String),
+            pl.Series("is_emp_nbr", emp_nbr_in, dtype=pl.Int8),
+            pl.Series("station_pair_class", pair_st_class_in, dtype=pl.String),
         )
-        .join(ref.warm_users_df, on="user_id", how="left")
-        .join(ref.u_st_cnt, on=["user_id", "station_id"], how="left")
-        .join(ref.u_tw_cnt, on=["user_id", "is_wknd", "h4"], how="left")
-        .join(ref.st_h4_prob, on=["station_id", "h4"], how="left")
-        .join(ref.g_tw_prob, on=["is_wknd", "h4"], how="left")
-        .join(ref.g_pair, on=["prev_st", "station_id"], how="left")
-        .join(ref.g_prev, on="prev_st", how="left")
-        .join(ref.g_ent, on="prev_st", how="left")
-        .join(ref.u_pair, on=["user_id", "prev_st", "station_id"], how="left")
-        .join(ref.u_prev, on=["user_id", "prev_st"], how="left")
+        .join(ref.warm_users_df, on="user_id", how="left", maintain_order="left")
+        .join(
+            ref.u_st_cnt,
+            on=["user_id", "station_id"],
+            how="left",
+            maintain_order="left",
+        )
+        .join(
+            ref.u_tw_cnt,
+            on=["user_id", "is_wknd", "h4"],
+            how="left",
+            maintain_order="left",
+        )
+        .join(
+            ref.st_h4_prob,
+            on=["station_id", "h4"],
+            how="left",
+            maintain_order="left",
+        )
+        .join(
+            ref.g_tw_prob,
+            on=["is_wknd", "h4"],
+            how="left",
+            maintain_order="left",
+        )
+        .join(
+            ref.g_pair,
+            on=["prev_st", "station_id"],
+            how="left",
+            maintain_order="left",
+        )
+        .join(ref.g_prev, on="prev_st", how="left", maintain_order="left")
+        .join(ref.g_ent, on="prev_st", how="left", maintain_order="left")
+        .join(
+            ref.u_pair,
+            on=["user_id", "prev_st", "station_id"],
+            how="left",
+            maintain_order="left",
+        )
+        .join(
+            ref.u_prev,
+            on=["user_id", "prev_st"],
+            how="left",
+            maintain_order="left",
+        )
     )
+
+    prev_arr = e["prev_st"].to_numpy()
+    emp_nbr = e["is_emp_nbr"].to_numpy()
+    is_infra = (e["station_pair_class"] == "suspected_footprint_mismatch").to_numpy()
 
     u_ref_n = np.nan_to_num(e["u_ref_n"].to_numpy(), nan=0.0)
     is_warm = u_ref_n >= float(ref.min_warm_sessions)
@@ -890,7 +1150,7 @@ def score_transitions(
         for r_i, v_m in zip(idx_list, mins, strict=True):
             d_nearest[r_i] = float(v_m)
 
-    # 2. Строго нормированный P_spatial(B | A) (суммируется в 1.0 для каждой БС A)
+    # 2. Строго нормированный P_spatial(B | A) (haversine в числителе и знаменателе)
     dk = e["dist_km"].to_numpy()
     z_a = np.array(
         [topology.spatial_norm_const.get(int(a), 1.0) for a in prev_arr],
@@ -915,7 +1175,6 @@ def score_transitions(
         u_ref_n + 3.0
     )
     p_st_h4 = np.nan_to_num(e["p_h4_st"].to_numpy(), nan=1.0 / 6.0)
-    # Снижаем штраф на станциях, для которых ночной трафик типичен (p_st_h4 высок)
     time_surp_vs_st = np.where(
         is_warm,
         np.maximum(
@@ -926,12 +1185,7 @@ def score_transitions(
     )
 
     # 4. Пять ортогональных каналов (без смешивания пространства, времени и физики):
-    # Канал 1 (Кинематика): v_adj_kmh (с поправкой на радиус БС и dt_jitter=30с;
-    # многопользовательские ошибочные пары/БС маршрутизируются в инженерный аудит)
     is_trans = (e["event_kind"] == "transition").to_numpy()
-    is_infra = np.array(
-        [c == "suspected_footprint_mismatch" for c in pair_st_class], dtype=bool
-    )
     adj_d = e["adj_dist_km"].to_numpy()
     dt_s = e["dt_start_sec"].to_numpy()
     v_adj = e["v_adj_kmh"].to_numpy()
@@ -944,17 +1198,12 @@ def score_transitions(
         0.0,
     )
 
-    # Канал 2 (Перекрытия активных/одновременных удалённых БС)
     overlap_score = e["overlap_excess_km"].to_numpy().astype(np.float64)
 
-    # Канал 3 (Осцилляции и штормы смен A<->B за последний час)
     n_sw = e["n_switches_1h"].to_numpy().astype(np.float64)
     n_rev = e["n_reversals_1h"].to_numpy().astype(np.float64)
     oscillation_score = np.where(is_trans, n_sw + 1.5 * n_rev, 0.0)
 
-    # Канал 4 (Пространственный маршрут): накопительная 2-часовая сумма удивления
-    # в незнакомой зоне (> 3 км от истории) с чистой поправкой на плавность шага
-    # (без специальных коэффициентов на выходные дни).
     is_smooth_hop = (emp_nbr == 1) | ((adj_d <= 6.0) & (v_adj <= 80.0))
     smooth_mult = np.where(is_smooth_hop, 0.35, 1.0)
     d_near_fill = np.nan_to_num(d_nearest, nan=0.0)
@@ -964,7 +1213,8 @@ def score_transitions(
         0.0,
     )
 
-    # Канал 5 (Временной контекст): удивление времени суток на БС (NaN при abstain)
+    # Канал 5 (Временной контекст): оценивается на ВСЕХ валидных наблюдениях
+    # (включая `observation` на той же БС, чтобы ночные подключения не терялись).
     temporal_context_score = np.where(is_warm, time_surp_vs_st, np.nan)
 
     scored = e.with_columns(
@@ -999,7 +1249,12 @@ def score_transitions(
         .unique(subset=["user_id", "start_time"], keep="last")
     )
     return (
-        scored.join(sp_roll, on=["user_id", "start_time"], how="left")
+        scored.join(
+            sp_roll,
+            on=["user_id", "start_time"],
+            how="left",
+            maintain_order="left",
+        )
         .with_columns(
             pl.when(pl.col("history_status") == "scored")
             .then(pl.col("_spatial_2h"))
@@ -1082,7 +1337,35 @@ def calibrate_incident_threshold(
     )
     if budget >= len(scores):
         return float(scores[-1])
-    return float(scores[budget - 1])
+    cand = float(scores[budget - 1])
+    # Если граница рассекает группу одинаковых скоров, исключаем её целиком,
+    # чтобы условие `score >= threshold` гарантированно не превышало бюджет.
+    if scores[budget] == cand:
+        strict_above = scores[scores > cand]
+        if len(strict_above) == 0:
+            return float("inf")
+        return float(strict_above[-1])
+    return cand
+
+
+def _bh_adjust_pvalues(pvals: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
+    """Поправка Бенджамини–Хохберга (FDR) по всем M проверкам в окне."""
+    m = len(pvals)
+    if m == 0:
+        return np.array([], dtype=np.float64)
+    order = np.argsort(pvals)
+    p_sorted = pvals[order]
+    ranks = np.arange(1, m + 1, dtype=np.float64)
+    q_sorted = np.minimum.accumulate((p_sorted * float(m) / ranks)[::-1])[::-1]
+    q_sorted = np.clip(q_sorted, 0.0, 1.0)
+    q = np.empty(m, dtype=np.float64)
+    q[order] = q_sorted
+    return q
+
+
+def _validate_hour_aligned(name: str, dt: datetime) -> None:
+    if dt.minute != 0 or dt.second != 0 or dt.microsecond != 0:
+        raise ValueError(f"{name} must be aligned to a whole hour, got {dt!r}")
 
 
 def detect_collective_network_events(
@@ -1100,15 +1383,28 @@ def detect_collective_network_events(
     blackout_drop_share_min: float = 0.80,
     blackout_min_persist_hours: int = 2,
     local_min_lam_2h: float = 8.0,
+    local_fdr_alpha: float = 0.01,
     local_poisson_p_max: float = 5e-4,
     local_max_obs_ratio: float = 0.25,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Трёхклассовый коллективный детектор уровня сети (`станция × час`):
-    1. `collector_blackout` (контроль качества сбора — НЕ радиоотказ!);
+    """Трёхклассовый каузальный детектор уровня сети (`станция × час`):
+    1. `collector_blackout` / `collector_blackout_suspect` (строго каузальный
+       статус по закрытии часа без заглядывания в будущее; полный ретроспективный
+       интервал выносится в отдельную колонку `is_collector_blackout_retro`);
     2. `holiday_redistribution` (календарные праздники — 0 ложных отказов);
-    3. `local_cell_outage` (2-часовой пуассоновский тест выживаемости на загруженных
-       БС `lam_2h >= 8` + диагностика перетока по всем соседним станциям).
+    3. `local_cell_outage` (2-часовой пуассоновский тест с почасовой поправкой
+       Бенджамини–Хохберга `q_fdr <= local_fdr_alpha` по ВСЕМ M наблюдаемым БС
+       данного часа + проверка перетока по всем соседям без произвольного лимита).
     """
+    _validate_hour_aligned("ref_start", ref_start)
+    _validate_hour_aligned("ref_end", ref_end)
+    _validate_hour_aligned("eval_start", eval_start)
+    _validate_hour_aligned("eval_end", eval_end)
+    if ref_start >= ref_end:
+        raise ValueError("ref_start must be strictly before ref_end")
+    if eval_start >= eval_end:
+        raise ValueError("eval_start must be strictly before eval_end")
+
     raw = sessions.collect() if isinstance(sessions, pl.LazyFrame) else sessions
     valid_list = topology.valid_st_ids.tolist()
 
@@ -1119,30 +1415,43 @@ def detect_collective_network_events(
             (pl.col("start_time").dt.weekday() >= 6).cast(pl.Int8).alias("is_wknd"),
         )
 
+    # Полная календарная сетка часов референсного окна (учитывает часы с 0 стартов!)
+    ref_grid = pl.DataFrame(
+        {
+            "hr_bin": pl.datetime_range(
+                ref_start, ref_end, interval="1h", closed="left", eager=True
+            )
+        }
+    ).with_columns(
+        pl.col("hr_bin").dt.hour().cast(pl.Int8).alias("hour"),
+        (pl.col("hr_bin").dt.weekday() >= 6).cast(pl.Int8).alias("is_wknd"),
+    )
+    ref_grid = _filter_exclude_windows(ref_grid, "hr_bin", ref_exclude_windows)
+    n_ref_by_slot = (
+        ref_grid.group_by("is_wknd", "hour").len().rename({"len": "n_slot_hrs"})
+    )
+
     ref_h = _hourly(
         raw.filter(
             (pl.col("start_time") >= ref_start)
             & (pl.col("start_time") < ref_end)
             & (pl.col("end_time") <= ref_end)
         )
-    )
-    ref_h = _filter_exclude_windows(ref_h, "start_time", ref_exclude_windows)
+    ).join(ref_grid.select("hr_bin"), on="hr_bin", how="semi")
 
-    # Полная сетка часов референсного окна для корректного учёта нулей
-    ref_hours_all = ref_h.select("hr_bin", "is_wknd", "hour").unique()
-    n_ref_by_slot = (
-        ref_hours_all.group_by("is_wknd", "hour").len().rename({"len": "n_slot_hrs"})
-    )
-
-    # Общегородская медиана стартов по (is_wknd, hour)
+    # Общегородская медиана стартов по (is_wknd, hour) с учётом нулевых часов
     city_ref = (
-        ref_h.group_by("hr_bin", "is_wknd", "hour")
-        .len()
+        ref_grid.join(
+            ref_h.group_by("hr_bin").len().rename({"len": "city_starts"}),
+            on="hr_bin",
+            how="left",
+        )
+        .with_columns(pl.col("city_starts").fill_null(0))
         .group_by("is_wknd", "hour")
-        .agg(pl.col("len").median().alias("city_med"))
+        .agg(pl.col("city_starts").median().alias("city_med"))
     )
 
-    # Почасовая пуассоновская интенсивность lam_hr и доля присутствия БС в каждом слоте
+    # Почасовая пуассоновская интенсивность lam_hr и доля присутствия БС
     st_ref_counts = ref_h.group_by("station_id", "hr_bin", "is_wknd", "hour").len()
     st_slot_stats = (
         st_ref_counts.group_by("station_id", "is_wknd", "hour")
@@ -1180,7 +1489,6 @@ def detect_collective_network_events(
         .join(city_ref, on=["is_wknd", "hour"], how="left")
     )
 
-    # Доля молчащих среди обычно активных в этом (is_wknd, hour) станций (>= 70%)
     usually_active = st_slot_stats.filter(pl.col("presence_rate") >= 0.70).select(
         "station_id", "is_wknd", "hour"
     )
@@ -1217,68 +1525,94 @@ def detect_collective_network_events(
         .sort("hr_bin")
     )
 
-    # Устойчивость blackout >= blackout_min_persist_hours подряд
+    # Строго каузальное подтверждение blackout: час t помечается подтверждённым
+    # ТОЛЬКО когда подряд набралось >= blackout_min_persist_hours часов <= t.
+    # Первые (k-1) часов получают каузальный статус `collector_blackout_suspect`,
+    # а полный ретроспективный интервал сохраняется в `is_collector_blackout_retro`.
     raw_blk = (
         hourly_status["active_silence_share"].to_numpy() >= blackout_silence_share_min
     ) & (hourly_status["city_drop_share"].to_numpy() >= blackout_drop_share_min)
-    is_blk_hr = np.zeros(len(raw_blk), dtype=bool)
+    n_hrs = len(raw_blk)
+    is_blk_causal = np.zeros(n_hrs, dtype=bool)
+    is_blk_suspect = np.zeros(n_hrs, dtype=bool)
+    is_blk_retro = np.zeros(n_hrs, dtype=bool)
+    run_len = 0
+    for idx_t in range(n_hrs):
+        if raw_blk[idx_t]:
+            run_len += 1
+            if run_len >= blackout_min_persist_hours:
+                is_blk_causal[idx_t] = True
+            else:
+                is_blk_suspect[idx_t] = True
+        else:
+            run_len = 0
+
     idx_b = 0
-    while idx_b < len(raw_blk):
+    while idx_b < n_hrs:
         if raw_blk[idx_b]:
             end_b = idx_b
-            while end_b < len(raw_blk) and raw_blk[end_b]:
+            while end_b < n_hrs and raw_blk[end_b]:
                 end_b += 1
             if (end_b - idx_b) >= blackout_min_persist_hours:
-                is_blk_hr[idx_b:end_b] = True
+                is_blk_retro[idx_b:end_b] = True
             idx_b = end_b
         else:
             idx_b += 1
 
     hourly_status = hourly_status.with_columns(
-        pl.Series("is_collector_blackout", is_blk_hr),
+        pl.Series("is_collector_blackout", is_blk_causal),
+        pl.Series("is_blackout_suspect", is_blk_suspect),
+        pl.Series("is_collector_blackout_retro", is_blk_retro),
     ).with_columns(
         pl.when(pl.col("is_collector_blackout"))
         .then(pl.lit("collector_blackout"))
+        .when(pl.col("is_blackout_suspect"))
+        .then(pl.lit("collector_blackout_suspect"))
         .when(pl.col("is_holiday"))
         .then(pl.lit("holiday_redistribution"))
         .otherwise(pl.lit("ordinary"))
         .alias("network_regime")
     )
 
-    # 3. Локальный 2-часовой пуассоновский тест отказа БС (вне blackout и праздников)
-    # Строим соседей для КАЖДОЙ валидной БС (эмпирические хэндоверы + Вороной fallback)
-    nbr_map: dict[int, list[int]] = defaultdict(list)
-    edge_src = emp_nbr_pairs if emp_nbr_pairs else topology.voronoi_edges
-    for a, b in edge_src:
-        if len(nbr_map[a]) < 8:
-            nbr_map[a].append(b)
-    for sid in valid_list:
-        if not nbr_map[sid]:
-            for a, b in topology.voronoi_edges:
-                if a == sid and len(nbr_map[sid]) < 5:
-                    nbr_map[sid].append(b)
+    # 3. Полный граф соседей (без произвольного лимита числа соседей!)
+    emp_adj: dict[int, set[int]] = defaultdict(set)
+    if emp_nbr_pairs:
+        for a, b in emp_nbr_pairs:
+            if a in topology.coord_map and b in topology.coord_map and a != b:
+                emp_adj[a].add(b)
+    vor_adj: dict[int, set[int]] = defaultdict(set)
+    for a, b in topology.voronoi_edges:
+        if a in topology.coord_map and b in topology.coord_map and a != b:
+            vor_adj[a].add(b)
 
-    # Наблюдаемые БС: хотя бы в одном часе lam_hr >= local_min_lam_2h / 3
+    nbr_map: dict[int, list[int]] = {}
+    for sid in valid_list:
+        raw_nbrs = emp_adj[sid] if emp_adj[sid] else vor_adj[sid]
+        la_s, lo_s = topology.coord_map[sid]
+        nbr_map[sid] = sorted(
+            raw_nbrs,
+            key=lambda nb: haversine_scalar(la_s, lo_s, *topology.coord_map[nb]),
+        )
+
+    out_schema: dict[str, Any] = {
+        "station_id": pl.Int32,
+        "hr_bin": pl.Datetime("us"),
+        "obs_2h": pl.Int64,
+        "lam_2h": pl.Float64,
+        "p_poisson": pl.Float64,
+        "q_fdr": pl.Float64,
+        "neighbor_excess_2h": pl.Float64,
+        "has_neighbor_spillover": pl.Boolean,
+    }
+
     busy_st_ids = (
         st_slot_stats.filter(pl.col("lam_hr") >= local_min_lam_2h / 3.0)["station_id"]
         .unique()
         .to_list()
     )
     if not busy_st_ids:
-        empty_out = pl.DataFrame(
-            schema={
-                "station_id": pl.Int32,
-                "hr_bin": pl.Datetime("us"),
-                "obs_2h": pl.Int64,
-                "lam_2h": pl.Float64,
-                "p_poisson": pl.Float64,
-                "neighbor_excess_2h": pl.Float64,
-                "has_neighbor_spillover": pl.Boolean,
-            }
-        )
-        return hourly_status, empty_out
+        return hourly_status, pl.DataFrame(schema=out_schema)
 
-    # Все станции-кандидаты + их соседи (чтобы переток считался по ВСЕМ соседям!)
     needed_sts: set[int] = {int(x) for x in busy_st_ids}
     for sid in busy_st_ids:
         needed_sts.update(nbr_map.get(int(sid), []))
@@ -1324,34 +1658,41 @@ def detect_collective_network_events(
         if dl is not None:
             delta_2h_lookup[(int(sid), hb)] = float(dl)
 
-    cands = st_grid.filter(
+    # Все M тестируемых гипотез (station_id, hr_bin) БЕЗ предварительной
+    # фильтрации по obs_2h — чтобы поправка BH-FDR учитывала полную множественность!
+    tested = st_grid.filter(
         pl.col("station_id").is_in(busy_st_ids)
         & (pl.col("network_regime") == "ordinary")
         & (pl.col("prev_regime") == "ordinary")
         & (pl.col("lam_2h") >= local_min_lam_2h)
+    )
+    if tested.is_empty():
+        return hourly_status, pl.DataFrame(schema=out_schema)
+
+    p_all = poisson.cdf(
+        tested["obs_2h"].to_numpy().astype(np.float64),
+        tested["lam_2h"].to_numpy().astype(np.float64),
+    )
+    # Почасовая каузальная поправка Бенджамини–Хохберга по всем M_hr станциям часа
+    q_all = np.ones(len(p_all), dtype=np.float64)
+    hr_bins_arr = tested["hr_bin"].to_list()
+    hr_groups: dict[datetime, list[int]] = defaultdict(list)
+    for row_i, hb_v in enumerate(hr_bins_arr):
+        hr_groups[hb_v].append(row_i)
+    for idxs in hr_groups.values():
+        idx_arr = np.array(idxs, dtype=np.int64)
+        q_all[idx_arr] = _bh_adjust_pvalues(p_all[idx_arr])
+
+    cands = tested.with_columns(
+        pl.Series("p_poisson", p_all, dtype=pl.Float64),
+        pl.Series("q_fdr", q_all, dtype=pl.Float64),
+    ).filter(
+        (pl.col("q_fdr") <= local_fdr_alpha)
+        & (pl.col("p_poisson") <= local_poisson_p_max)
         & (pl.col("obs_2h") <= local_max_obs_ratio * pl.col("lam_2h"))
     )
     if cands.is_empty():
-        empty_out = pl.DataFrame(
-            schema={
-                "station_id": pl.Int32,
-                "hr_bin": pl.Datetime("us"),
-                "obs_2h": pl.Int64,
-                "lam_2h": pl.Float64,
-                "p_poisson": pl.Float64,
-                "neighbor_excess_2h": pl.Float64,
-                "has_neighbor_spillover": pl.Boolean,
-            }
-        )
-        return hourly_status, empty_out
-
-    p_vals = poisson.cdf(
-        cands["obs_2h"].to_numpy().astype(np.float64),
-        cands["lam_2h"].to_numpy().astype(np.float64),
-    )
-    cands = cands.with_columns(pl.Series("p_poisson", p_vals, dtype=pl.Float64)).filter(
-        pl.col("p_poisson") <= local_poisson_p_max
-    )
+        return hourly_status, pl.DataFrame(schema=out_schema)
 
     nbr_excess = []
     for sid, hb in zip(
@@ -1378,6 +1719,7 @@ def detect_collective_network_events(
             "obs_2h",
             "lam_2h",
             "p_poisson",
+            "q_fdr",
             "neighbor_excess_2h",
             "has_neighbor_spillover",
         )
@@ -1394,11 +1736,32 @@ def inject_raw_cell_outage(
     outage_start: datetime,
     *,
     duration_hours: int = 2,
-    spill_fraction: float = 0.5,
+    drop_fraction: float = 1.0,
+    spill_fraction: float = 1.0,
     policy: str = "nearest_neighbor",
     seed: int = 42,
 ) -> pl.DataFrame:
-    """Сквозная инъекция локального отказа БС прямо в сырые сессии."""
+    """Сквозная инъекция локального отказа БС прямо в сырые сессии.
+
+    Параметры:
+    - `drop_fraction`: доля стартов на `target_station`, потерянных во время сбоя
+      (`1.0` — полный отказ, `< 1.0` — частичная деградация).
+    - `spill_fraction`: доля среди потерянных стартов, которые перетекли на
+      целевые станции выбранной политики (остаток `1 - spill_fraction` исчезает,
+      не оставаясь на отказавшей БС!).
+    - `policy`: строго одна из `{"nearest_neighbor", "disappear", "distant_overshoot"}`.
+    """
+    valid_policies = {"nearest_neighbor", "disappear", "distant_overshoot"}
+    if policy not in valid_policies:
+        allowed = sorted(valid_policies)
+        raise ValueError(f"Unknown outage policy {policy!r}; expected one of {allowed}")
+    if not (0.0 <= drop_fraction <= 1.0):
+        raise ValueError(f"drop_fraction must be in [0, 1], got {drop_fraction}")
+    if not (0.0 <= spill_fraction <= 1.0):
+        raise ValueError(f"spill_fraction must be in [0, 1], got {spill_fraction}")
+    if target_station not in topology.coord_map:
+        raise ValueError(f"target_station {target_station} is not in valid topology")
+
     rng = np.random.default_rng(seed)
     outage_end = outage_start + timedelta(hours=duration_hours)
     in_outage = (
@@ -1412,10 +1775,12 @@ def inject_raw_cell_outage(
         return eval_sessions
 
     n_aff = len(affected)
-    if policy == "disappear":
-        keep_mask = rng.random(n_aff) >= spill_fraction
-        kept = affected.filter(pl.Series(keep_mask))
-        return pl.concat([untouched, kept], how="vertical")
+    drop_mask = rng.random(n_aff) < drop_fraction
+    surviving = affected.filter(pl.Series(~drop_mask))
+    dropped = affected.filter(pl.Series(drop_mask))
+
+    if policy == "disappear" or dropped.is_empty():
+        return pl.concat([untouched, surviving], how="vertical")
 
     t_lat, t_lon = topology.coord_map[target_station]
     d_all = haversine_array(
@@ -1425,37 +1790,49 @@ def inject_raw_cell_outage(
         topology.valid_lons,
     )
     if policy == "nearest_neighbor":
-        nbrs = [
+        emp_cands = [
             b
             for a, b in emp_nbr_pairs
-            if a == target_station and b in topology.coord_map
+            if a == target_station and b in topology.idx_map and b != target_station
         ]
-        if not nbrs:
+        if emp_cands:
+            emp_cands.sort(key=lambda b: float(d_all[topology.idx_map[b]]))
+            targets = emp_cands[:3]
+        else:
             order = np.argsort(d_all)
-            nbrs = [int(topology.valid_st_ids[i]) for i in order[1:4]]
-        targets = nbrs[:3]
+            targets = [
+                int(topology.valid_st_ids[idx])
+                for idx in order
+                if int(topology.valid_st_ids[idx]) != target_station
+            ][:3]
+        if not targets:
+            raise ValueError(
+                f"No valid neighbor targets found for target_station={target_station}"
+            )
     else:
+        # policy == "distant_overshoot"
         far_idx = np.flatnonzero((d_all >= 12.0) & (d_all <= 22.0))
-        targets = (
-            [int(topology.valid_st_ids[far_idx[0]])]
-            if len(far_idx) > 0
-            else [target_station]
-        )
+        if len(far_idx) == 0:
+            raise ValueError(
+                f"No distant_overshoot targets (12–22 km) for station {target_station}"
+            )
+        far_sorted = far_idx[np.argsort(d_all[far_idx])]
+        targets = [int(topology.valid_st_ids[int(far_sorted[0])])]
 
-    move_mask = rng.random(n_aff) < spill_fraction
-    new_sts = affected["station_id"].to_numpy().copy()
-    new_lats = affected["latitude"].to_numpy().copy()
-    new_lons = affected["longitude"].to_numpy().copy()
-    for idx_m in np.flatnonzero(move_mask):
-        pick = int(targets[int(rng.integers(0, len(targets)))])
-        la, lo = topology.coord_map[pick]
-        new_sts[idx_m] = pick
-        new_lats[idx_m] = la
-        new_lons[idx_m] = lo
+    n_drop = len(dropped)
+    spill_mask = rng.random(n_drop) < spill_fraction
+    spilled = dropped.filter(pl.Series(spill_mask))
+    if spilled.is_empty():
+        return pl.concat([untouched, surviving], how="vertical")
 
-    reassigned = affected.with_columns(
-        pl.Series("station_id", new_sts, dtype=pl.Int32),
+    picks = [
+        int(targets[int(rng.integers(0, len(targets)))]) for _ in range(len(spilled))
+    ]
+    new_lats = [topology.coord_map[p][0] for p in picks]
+    new_lons = [topology.coord_map[p][1] for p in picks]
+    reassigned = spilled.with_columns(
+        pl.Series("station_id", picks, dtype=pl.Int32),
         pl.Series("latitude", new_lats, dtype=pl.Float64),
         pl.Series("longitude", new_lons, dtype=pl.Float64),
     )
-    return pl.concat([untouched, reassigned], how="vertical")
+    return pl.concat([untouched, surviving, reassigned], how="vertical")
