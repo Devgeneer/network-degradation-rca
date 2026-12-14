@@ -201,9 +201,14 @@ def deduplicate_episode_signals(
             pl.col("threshold_p90").first(),
             pl.col("threshold_p95").first(),
             pl.col("source_p90").first().alias("threshold_p90_source"),
-            pl.col("_prior_alerted").first().alias("suppressed_prior_split"),
+            pl.col("_prior_alerted").first().alias("already_alerted_prior_split"),
+            (pl.col("_prior_alerted") & pl.col("is_signal"))
+            .any()
+            .alias("suppressed_prior_split"),
             pl.col("_eff_signal").any().alias("alerted"),
-            pl.col("alert_trigger").any().alias("reached_confirmed_alert"),
+            (pl.col("alert_trigger") & (~pl.col("_prior_alerted")))
+            .any()
+            .alias("reached_confirmed_alert"),
             pl.col("_eff_signal").sum().cast(pl.UInt32).alias("n_signal_ticks"),
             pl.col("prediction_time")
             .filter(pl.col("_eff_signal"))
@@ -308,18 +313,22 @@ def evaluate_episode_warnings(
     """
     if period_days <= 0:
         raise ValueError("period_days должен быть положительным")
+    sig_cols = [
+        "episode_id",
+        "alerted",
+        "reached_confirmed_alert",
+        "first_signal_time",
+        "first_signal_elapsed_min",
+        "first_signal_level",
+        "signaled_before_p90",
+        "signaled_strictly_before_p90",
+        "threshold_p90",
+    ]
+    has_prior_col = "already_alerted_prior_split" in episode_signals.columns
+    if has_prior_col:
+        sig_cols.append("already_alerted_prior_split")
     joined = episode_gt.join(
-        episode_signals.select(
-            "episode_id",
-            "alerted",
-            "reached_confirmed_alert",
-            "first_signal_time",
-            "first_signal_elapsed_min",
-            "first_signal_level",
-            "signaled_before_p90",
-            "signaled_strictly_before_p90",
-            "threshold_p90",
-        ),
+        episode_signals.select(sig_cols),
         on="episode_id",
         how="left",
         validate="1:1",
@@ -328,16 +337,26 @@ def evaluate_episode_warnings(
         pl.col("first_signal_level").fill_null("none"),
         pl.col("signaled_before_p90").fill_null(False),
         pl.col("signaled_strictly_before_p90").fill_null(False),
+        (
+            pl.col("already_alerted_prior_split").fill_null(False)
+            if has_prior_col
+            else pl.lit(False)
+        ).alias("_prior_excl"),
     )
 
     n_total = joined.height
+    n_prior_excl = int(joined["_prior_excl"].sum())
     n_alerts_all = int(joined["alerted"].sum())
-    known = joined.filter(pl.col("is_anomalous_prolonged").is_not_null())
+    # Эпизоды, уже выдавшие сигнал в прошлом сплите, не являются кандидатами
+    # на новый первый сигнал и не должны считаться False Negatives.
+    at_risk = joined.filter(~pl.col("_prior_excl"))
+    known = at_risk.filter(pl.col("is_anomalous_prolonged").is_not_null())
     n_known = known.height
-    n_unknown = n_total - n_known
+    n_unknown = at_risk.height - n_known
     if n_known == 0:
         return {
             "n_episodes": n_total,
+            "n_prior_alerted_excluded": n_prior_excl,
             "n_known_episodes": 0,
             "n_unknown_episodes": n_unknown,
             "n_positive": 0,
@@ -465,6 +484,7 @@ def evaluate_episode_warnings(
 
     return {
         "n_episodes": n_total,
+        "n_prior_alerted_excluded": n_prior_excl,
         "n_known_episodes": n_known,
         "n_unknown_episodes": n_unknown,
         "n_positive": n_pos,

@@ -128,19 +128,31 @@ def test_dedup_cross_split_suppression_censor_safe_lead_and_paired_cmp() -> None
     assert ep0["threshold_p90_source"] == "station_context"
 
     # Повторный «первый» сигнал в следующем сплите подавляется через prior_alerted
+    # и НЕ считается False Negative при оценке recall!
     sig_next = deduplicate_episode_signals(
         online,
         score_online_warnings(online, rule="catboost_two_tier"),
-        prior_alerted_episodes={"0:1"},
+        prior_alerted_episodes={"0:1", "1:2"},
     )
     ep0_sup = sig_next.filter(pl.col("episode_id") == "0:1").row(0, named=True)
+    ep1_sup = sig_next.filter(pl.col("episode_id") == "1:2").row(0, named=True)
+    assert ep0_sup["already_alerted_prior_split"] is True
     assert ep0_sup["suppressed_prior_split"] is True
     assert ep0_sup["alerted"] is False
+    assert ep0_sup["reached_confirmed_alert"] is False
+    # 1:2 не имел триггера в этом сплите -> already_alerted=True, suppressed=False
+    assert ep1_sup["already_alerted_prior_split"] is True
+    assert ep1_sup["suppressed_prior_split"] is False
 
     # Правоцензурированный TP (3:4) НЕ загрязняет median_lead_to_end_complete_min!
     gt = build_episode_ground_truth(df)
     gt_map = dict(gt.select("episode_id", "is_anomalous_prolonged").iter_rows())
     assert gt_map == {"0:1": True, "1:2": False, "2:3": None, "3:4": True}
+
+    m_next = evaluate_episode_warnings(sig_next, gt, period_days=1.0)
+    assert m_next["n_prior_alerted_excluded"] == 2
+    assert m_next["n_positive"] == 1
+    assert m_next["recall"] == pytest.approx(1.0)
 
     m = evaluate_episode_warnings(sig_cb, gt, period_days=1.0)
     assert m["n_tp_complete"] == 1
