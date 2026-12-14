@@ -164,6 +164,8 @@ pytest -q                            # запуск автотестов
 
 После выполнения ноутбука отдельно создайте ноябрьскую таблицу командой `python scripts/run_downtime_test.py` из корня проекта в том же окружении (PowerShell: `.\.venv\Scripts\python.exe scripts/run_downtime_test.py`). Результат — `data/artifacts/downtime/test_model_predictions.parquet`, диагностика — `test_metadata.json` рядом с ним. Используется непрерывная история с июня, прогнозы за [01.11.2014 00:00, 30.11.2014 21:00); последние три часа ноября исключены консервативно из-за неполноты наблюдения. Неизвестные цели остаются null. Исполнитель только загружает замороженную v1 и сохранённые baseline/пороги, без обучения, выбора параметров и оценки качества на Test. При повторном запуске совпадающие таблицы проверяются без перезаписи; несовпадение вызывает ошибку.
 
+Для раннего оповещения (Early Warning), каузального контекста 5 ближайших валидных соседних БС и финальной оценки на `Test` выполните с чистого ядра [`notebooks/010b_downtime_early_warning.ipynb`](notebooks/010b_downtime_early_warning.ipynb) (логика — `src/telecom_ml/tasks/downtime_warning.py`). Ноутбук формирует витрины сигналов `data/artifacts/downtime/{val,test}_early_warning_signals.parquet`, графики в [`reports/figures/downtime/`](reports/figures/downtime/) и дополняет `reports/downtime_metrics.json` метриками `Test` и Early Warning.
+
 ## Список литературы
 
 1. Li Y., Zhou A., Ma X., Wang S. Profit-aware Edge Server Placement // *IEEE Internet of Things Journal*. — 2022. — Vol. 9, No. 1. — P. 55–67.
