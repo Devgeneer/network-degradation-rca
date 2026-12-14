@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import math
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -21,6 +22,16 @@ DEFAULT_BLACKOUT_WINDOW: tuple[datetime, datetime] = (
     datetime(2014, 10, 11, 23, 0, 0),
     datetime(2014, 10, 12, 23, 0, 0),
 )
+
+CHANNEL_SCORE_COLUMNS: dict[str, str] = {
+    "kinematic": "kinematic_score",
+    "overlap": "overlap_score",
+    "oscillation": "oscillation_score",
+    "spatial_route": "spatial_route_score",
+    "temporal_context": "temporal_context_score",
+}
+PHYSICAL_CHANNELS: frozenset[str] = frozenset({"kinematic", "overlap", "oscillation"})
+PERSONAL_CHANNELS: frozenset[str] = frozenset({"spatial_route", "temporal_context"})
 
 ML_COMPARISON_FEATURES: tuple[str, ...] = (
     "log_adj_dist",
@@ -1934,3 +1945,373 @@ def inject_raw_cell_outage(
         pl.Series("longitude", new_lons, dtype=pl.Float64),
     )
     return pl.concat([untouched, surviving, reassigned], how="vertical")
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    f = float(value)
+    return default if math.isnan(f) else f
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None:
+        return default
+    if isinstance(value, float) and math.isnan(value):
+        return default
+    return int(value)
+
+
+def _format_incident_explanation(
+    channel: str,
+    row: dict[str, Any],
+    score: float,
+    threshold: float,
+) -> tuple[str, str, str, str]:
+    """Формирует фактический сигнал и конкурирующие гипотезы на русском языке."""
+    prev_st = _safe_int(row.get("prev_st"), -1)
+    cur_st = _safe_int(row.get("station_id"), -1)
+    ov_src = _safe_int(row.get("overlap_source_st"), -1)
+    hist_status = str(row.get("history_status") or "abstain")
+    is_rollover = _safe_int(row.get("is_rollover_window"), 0) == 1
+    pair_cls = str(row.get("station_pair_class") or "normal")
+    event_kind = str(row.get("event_kind") or "transition")
+
+    abstain_note = (
+        " Личная история недостаточна (abstain); физический канал оценён без"
+        " личной базы."
+        if hist_status == "abstain" and channel in PHYSICAL_CHANNELS
+        else ""
+    )
+    rollover_note = (
+        " Попадает в окно границы биллинга 07:00/23:00." if is_rollover else ""
+    )
+
+    if channel == "kinematic":
+        mode = "online_event_replay"
+        dist_km = _safe_float(row.get("dist_km"))
+        adj_dist = _safe_float(row.get("adj_dist_km"))
+        dt_s = _safe_int(row.get("dt_start_sec"))
+        corridor_note = (
+            " Пара относится к коридорному/дальнему профилю станций."
+            if pair_cls == "corridor_or_overshoot"
+            else ""
+        )
+        observed = (
+            f"Переход БС {prev_st} -> {cur_st}: расстояние {dist_km:.1f} км "
+            f"(после поправки на покрытие {adj_dist:.1f} км) за {dt_s} с, "
+            f"скорректированная скорость {score:.1f} км/ч (порог {threshold:.1f})."
+            f"{rollover_note}{corridor_note}{abstain_note}"
+        )
+        hypotheses = (
+            "Нельзя подтвердить по одному журналу; конкурирующие гипотезы: "
+            "артефакт буферизации или сдвига отметок времени биллинга; "
+            "дальний радиоприём (overshoot) или неточность координат БС; "
+            "скоростной транспорт; параллельная активность устройств под одним ID."
+        )
+    elif channel == "overlap":
+        mode = "online_event_replay"
+        src_st = ov_src if ov_src >= 0 else prev_st
+        active_km = _safe_float(row.get("active_diff_km"))
+        is_sim = _safe_int(row.get("is_sim_multi_bs"), 0) == 1
+        if is_sim or event_kind == "simultaneous_multi_bs":
+            observed = (
+                f"Одновременный старт сессий на БС {src_st} и БС {cur_st}: "
+                f"расстояние {active_km:.1f} км, превышение зоны покрытия "
+                f"{score:.2f} км (порог {threshold:.2f})."
+                f"{rollover_note}{abstain_note}"
+            )
+        else:
+            observed = (
+                f"Активное перекрытие: при открытой сессии на БС {src_st} начата "
+                f"сессия на БС {cur_st} (расстояние {active_km:.1f} км, "
+                f"превышение покрытия {score:.2f} км, порог {threshold:.2f})."
+                f"{rollover_note}{abstain_note}"
+            )
+        hypotheses = (
+            "Нельзя подтвердить по одному журналу; конкурирующие гипотезы: "
+            "задержка закрытия предыдущей сессии при хэндовере; перекрытие "
+            "секторов или дальний приём на границе сот; рассинхронизация часов "
+            "в биллинге; параллельная активность устройств под одним ID."
+        )
+    elif channel == "oscillation":
+        n_sw = _safe_int(row.get("n_switches_1h"))
+        n_rev = _safe_int(row.get("n_reversals_1h"))
+        n_uniq = _safe_int(row.get("n_uniq_st_1h"))
+        is_aba = _safe_int(row.get("is_aba_return"), 0) == 1
+        aba_km = _safe_float(row.get("aba_dist_km"))
+        mode = "online_1h_window_with_aba_return" if is_aba else "online_1h_window"
+        aba_note = (
+            f" Зафиксирован возврат A->B+->A на дистанции {aba_km:.1f} км "
+            "(отмечен в момент возврата на A)."
+            if is_aba
+            else ""
+        )
+        observed = (
+            f"Серия переключений за 1 ч: {n_sw} смен БС, {n_rev} возвратов A<->B, "
+            f"{n_uniq} уник. БС (скор {score:.1f}, порог {threshold:.1f}; "
+            f"текущий переход БС {prev_st} -> {cur_st})."
+            f"{aba_note}{rollover_note}{abstain_note}"
+        )
+        hypotheses = (
+            "Нельзя подтвердить по одному журналу; конкурирующие гипотезы: "
+            "пинг-понг хэндовер на границе покрытия сот или внутри здания; "
+            "локальная нестабильность или перегрузка радиоканала; движение "
+            "вдоль границы плотных микросот."
+        )
+    elif channel == "spatial_route":
+        mode = "online_2h_window"
+        d_near = _safe_float(row.get("d_nearest_known_km"))
+        cw_nll = _safe_float(row.get("cw_markov_nll"))
+        u_ref_n = _safe_int(row.get("u_ref_n"))
+        emp_note = (
+            " Последний шаг совпадает с эмпирической парой соседей."
+            if _safe_int(row.get("is_emp_nbr"), 0) == 1
+            else ""
+        )
+        observed = (
+            f"Накопленная новизна маршрута за 2 ч {score:.2f} (порог {threshold:.2f}): "
+            f"переход БС {prev_st} -> {cur_st}, дистанция до ближайшей знакомой "
+            f"БС {d_near:.1f} км, CW-Markov NLL {cw_nll:.2f} "
+            f"(история абонента: {u_ref_n} сессий).{emp_note}"
+        )
+        hypotheses = (
+            "Нельзя подтвердить по одному журналу; конкурирующие гипотезы: "
+            "редкая или сезонно-праздничная поездка; смена регулярного маршрута "
+            "(дом/работа); переток трафика при изменении локального покрытия; "
+            "нетипичное перемещение устройства."
+        )
+    else:
+        mode = "online_event_replay"
+        hour = _safe_int(row.get("hour"))
+        is_wknd = _safe_int(row.get("is_wknd")) == 1
+        p_h4_st = _safe_float(row.get("p_h4_st"), 1.0 / 6.0)
+        u_ref_n = _safe_int(row.get("u_ref_n"))
+        day_kind = "выходной" if is_wknd else "будни"
+        obs_note = (
+            " Зафиксировано как наблюдение без смены БС."
+            if event_kind == "observation"
+            else ""
+        )
+        observed = (
+            f"Нетипичное время суток ({hour:02d}:00, {day_kind}) на БС {cur_st}: "
+            f"скор {score:.2f} (порог {threshold:.2f}) с поправкой на суточный "
+            f"профиль БС (P(слот|БС)={p_h4_st:.2f}, история: {u_ref_n} сессий)."
+            f"{obs_note}"
+        )
+        hypotheses = (
+            "Нельзя подтвердить по одному журналу; конкурирующие гипотезы: "
+            "разовое изменение расписания (ночная поездка, работа в смену, "
+            "бессонница); фоновая синхронизация приложений; праздничный или "
+            "выходной сдвиг активности."
+        )
+
+    explanation = f"Наблюдаемый сигнал: {observed} Конкурирующие гипотезы: {hypotheses}"
+    return mode, observed, hypotheses, explanation
+
+
+def build_incident_explanations(
+    scored: pl.DataFrame,
+    thresholds: Mapping[str, float],
+    *,
+    dedup_unit: str = "day",
+    split_name: str = "unspecified",
+    user_clusters: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """Строит витринную таблицу инцидентов с фактическими русскими объяснениями.
+
+    Гарантии:
+    - Физические каналы (`kinematic`, `overlap`, `oscillation`) НЕ подавляются
+      при `history_status == "abstain"`.
+    - Личные каналы (`spatial_route`, `temporal_context`) срабатывают строго при
+      `history_status == "scored"`.
+    - Ретроспективный флаг ETL `is_simultaneous_start` никогда не читается.
+    - Формулировки содержат строго наблюдаемые сигналы и конкурирующие гипотезы
+      без неподтверждённых утверждений о клонировании SIM или поломке железа.
+    """
+    unknown = set(thresholds) - set(CHANNEL_SCORE_COLUMNS)
+    if unknown:
+        raise ValueError(
+            f"Unknown anomaly channels in thresholds: {sorted(unknown)}; "
+            f"expected subset of {sorted(CHANNEL_SCORE_COLUMNS)}"
+        )
+    for ch_name, thr_val in thresholds.items():
+        if math.isnan(float(thr_val)):
+            raise ValueError(f"Threshold for channel {ch_name!r} must not be NaN")
+
+    # Игнорируем ретроспективный столбец ETL `is_simultaneous_start`, даже если он
+    # присутствовал на входе, гарантируя отсутствие утечки.
+    work = (
+        scored.drop("is_simultaneous_start")
+        if "is_simultaneous_start" in scored.columns
+        else scored
+    )
+    work, unit_col = _resolve_dedup_unit(work, dedup_unit)
+
+    out_schema: dict[str, Any] = {
+        "split": pl.String,
+        "user_id": pl.String,
+        "channel": pl.String,
+        "incident_bin": pl.String,
+        "prev_start_time": pl.Datetime("us"),
+        "start_time": pl.Datetime("us"),
+        "end_time": pl.Datetime("us"),
+        "prev_st": pl.Int32,
+        "station_id": pl.Int32,
+        "overlap_source_st": pl.Int32,
+        "event_kind": pl.String,
+        "score": pl.Float64,
+        "threshold": pl.Float64,
+        "events_in_incident": pl.UInt32,
+        "history_status": pl.String,
+        "signal_availability_mode": pl.String,
+        "station_pair_class": pl.String,
+        "is_rollover_window": pl.Int8,
+        "observed_signals": pl.String,
+        "competing_hypotheses": pl.String,
+        "explanation": pl.String,
+    }
+
+    rows_out: list[tuple[Any, ...]] = []
+    for ch, score_col in CHANNEL_SCORE_COLUMNS.items():
+        if ch not in thresholds:
+            continue
+        thr = float(thresholds[ch])
+        if ch in PERSONAL_CHANNELS:
+            ch_frame = work.filter(pl.col("history_status") == "scored")
+        else:
+            # Физические каналы оцениваются для всех абонентов, включая `abstain`.
+            ch_frame = work
+
+        incs = deduplicate_user_incidents(
+            ch_frame, score_col, thr, channel_name=ch, dedup_unit=dedup_unit
+        )
+        if incs.is_empty():
+            continue
+
+        for row in incs.to_dicts():
+            score_val = float(row[score_col])
+            mode, observed, hypotheses, explanation = _format_incident_explanation(
+                ch, row, score_val, thr
+            )
+            start_dt: datetime = row["start_time"]
+            prev_dt: datetime = row.get("prev_start_time") or start_dt
+            t_e_val = row.get("t_e")
+            end_dt = (
+                TIME_ORIGIN + timedelta(seconds=int(t_e_val))
+                if t_e_val is not None
+                else start_dt
+            )
+            inc_bin_raw = row[unit_col]
+            inc_bin_str = (
+                inc_bin_raw.isoformat()
+                if hasattr(inc_bin_raw, "isoformat")
+                else str(inc_bin_raw)
+            )
+            rows_out.append(
+                (
+                    split_name,
+                    str(row["user_id"]),
+                    ch,
+                    inc_bin_str,
+                    prev_dt,
+                    start_dt,
+                    end_dt,
+                    _safe_int(row.get("prev_st"), -1),
+                    _safe_int(row.get("station_id"), -1),
+                    _safe_int(row.get("overlap_source_st"), -1),
+                    str(row.get("event_kind") or "transition"),
+                    score_val,
+                    thr,
+                    _safe_int(row.get("events_in_incident"), 1),
+                    str(row.get("history_status") or "abstain"),
+                    mode,
+                    str(row.get("station_pair_class") or "normal"),
+                    _safe_int(row.get("is_rollover_window"), 0),
+                    observed,
+                    hypotheses,
+                    explanation,
+                )
+            )
+
+    result = (
+        pl.DataFrame(rows_out, schema=out_schema, orient="row")
+        if rows_out
+        else pl.DataFrame(schema=out_schema)
+    )
+
+    if user_clusters is not None:
+        ctx_cols = [
+            c
+            for c in ("cluster_id", "segment_name", "confidence_tier")
+            if c in user_clusters.columns
+        ]
+        if ctx_cols and "user_id" in user_clusters.columns:
+            ctx = user_clusters.select("user_id", *ctx_cols).unique(
+                subset=["user_id"], keep="first"
+            )
+            result = result.join(ctx, on="user_id", how="left", maintain_order="left")
+
+    if not result.is_empty():
+        result = result.sort(
+            ["channel", "score", "start_time", "user_id"],
+            descending=[False, True, False, False],
+        )
+    return result
+
+
+def build_station_audit_table(
+    stations: pl.DataFrame,
+    topology: StationTopology,
+    ref: AnomalyReference,
+) -> pl.DataFrame:
+    """Формирует сводную таблицу аудита базовых станций для витрины артефактов."""
+    emp_deg: dict[int, int] = defaultdict(int)
+    for a, b in ref.emp_nbr_pairs:
+        if a != b:
+            emp_deg[int(a)] += 1
+    fast_deg: dict[int, int] = defaultdict(int)
+    for a, b in ref.recurring_fast_pairs:
+        if a != b:
+            fast_deg[int(a)] += 1
+
+    rows: list[tuple[Any, ...]] = []
+    for r in stations.sort("station_id").to_dicts():
+        sid = int(r["station_id"])
+        is_valid = bool(r["is_valid_shanghai_coord"])
+        r_loc = topology.r_local_map.get(sid) if is_valid else None
+        audit_cls = (
+            ref.station_classes.get(sid, "normal")
+            if is_valid
+            else "invalid_coord_outside_shanghai"
+        )
+        rows.append(
+            (
+                sid,
+                float(r["latitude"]) if r["latitude"] is not None else None,
+                float(r["longitude"]) if r["longitude"] is not None else None,
+                is_valid,
+                r_loc,
+                audit_cls,
+                emp_deg.get(sid, 0),
+                fast_deg.get(sid, 0),
+                ref.ref_start,
+                ref.ref_end,
+            )
+        )
+    return pl.DataFrame(
+        rows,
+        schema={
+            "station_id": pl.Int32,
+            "latitude": pl.Float64,
+            "longitude": pl.Float64,
+            "is_valid_shanghai_coord": pl.Boolean,
+            "r_local_km": pl.Float64,
+            "audit_class": pl.String,
+            "n_emp_neighbors": pl.UInt32,
+            "n_recurring_fast_partners": pl.UInt32,
+            "ref_start": pl.Datetime("us"),
+            "ref_end": pl.Datetime("us"),
+        },
+        orient="row",
+    )

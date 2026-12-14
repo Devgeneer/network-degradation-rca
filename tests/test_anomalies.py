@@ -1,10 +1,14 @@
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import polars as pl
 import pytest
+import yaml
 
 from telecom_ml.tasks.anomalies import (
+    build_incident_explanations,
+    build_station_audit_table,
     build_station_topology,
     calibrate_incident_threshold,
     deduplicate_user_incidents,
@@ -832,3 +836,174 @@ def test_round2_review_fixes_del_fallback_blackouts_overlap_src_route_and_warmup
         (pl.col("station_id") == 0)
         & (pl.col("start_time") >= datetime(2014, 7, 1, 12, 0))
     ).is_empty()
+
+
+def test_build_incident_explanations_preserves_physical_abstain_and_wording() -> None:
+    st_df = _make_stations()
+    topo = build_station_topology(st_df, k_nn=3)
+    rows: list[tuple[str, datetime, datetime, int]] = []
+
+    # Тёплый абонент (25 дневных сессий на БС 0 -> 1 в июне)
+    for d in range(1, 14):
+        t0 = datetime(2014, 6, d, 12, 0)
+        rows.append(("warm_u", t0, t0 + timedelta(minutes=2), 0))
+        rows.append(("warm_u", t0 + timedelta(minutes=5), t0 + timedelta(minutes=7), 1))
+        t_bg = datetime(2014, 6, d, 3, 0)
+        rows.append(("bg_u", t_bg, t_bg + timedelta(minutes=5), 1))
+
+    # Июль: тёплый абонент — ночной выезд на новую БС 3 (spatial_route + temporal)
+    rows.append(("warm_u", datetime(2014, 7, 1, 3, 0), datetime(2014, 7, 1, 3, 2), 0))
+    rows.append(("warm_u", datetime(2014, 7, 1, 3, 20), datetime(2014, 7, 1, 3, 25), 3))
+
+    # Холодный абонент (abstain) — три физических события:
+    # 1) длинная сессия на БС 0 [10:00..11:00], быстрый скачок+перекрытие на БС 3,
+    # 2) серия переключений 0 <-> 3 (oscillation + ABA return)
+    rows.append(
+        ("cold_phys", datetime(2014, 7, 1, 10, 0), datetime(2014, 7, 1, 11, 0), 0)
+    )
+    rows.append(
+        ("cold_phys", datetime(2014, 7, 1, 10, 1), datetime(2014, 7, 1, 10, 2), 3)
+    )
+    rows.append(
+        ("cold_phys", datetime(2014, 7, 1, 10, 4), datetime(2014, 7, 1, 10, 5), 0)
+    )
+    rows.append(
+        ("cold_phys", datetime(2014, 7, 1, 10, 7), datetime(2014, 7, 1, 10, 8), 3)
+    )
+    rows.append(
+        ("cold_phys", datetime(2014, 7, 1, 10, 10), datetime(2014, 7, 1, 10, 11), 0)
+    )
+
+    sess = pl.DataFrame(
+        rows,
+        schema={
+            "user_id": pl.String,
+            "start_time": pl.Datetime("us"),
+            "end_time": pl.Datetime("us"),
+            "station_id": pl.Int32,
+        },
+        orient="row",
+    )
+    tr = replay_causal_transitions(sess, topo, blackout_window=None)
+    ref = fit_anomaly_reference(
+        sess, tr, topo, datetime(2014, 6, 1), datetime(2014, 7, 1), min_warm_sessions=20
+    )
+    scored = score_transitions(
+        tr.filter(pl.col("start_time") >= datetime(2014, 7, 1)), ref, topo
+    )
+
+    # Защита в глубину: даже при непустом числе в личном канале при abstain
+    # build_incident_explanations блокирует личный канал, не подавляя физические.
+    scored_tampered = scored.with_columns(
+        pl.when(pl.col("history_status") == "abstain")
+        .then(pl.lit(999.0))
+        .otherwise(pl.col("spatial_route_score"))
+        .alias("spatial_route_score")
+    )
+
+    thrs = {
+        "kinematic": 100.0,
+        "overlap": 1.0,
+        "oscillation": 4.0,
+        "spatial_route": 0.5,
+        "temporal_context": 0.5,
+    }
+    clusters = pl.DataFrame(
+        {
+            "user_id": ["warm_u", "warm_u"],
+            "cluster_id": pl.Series([2, 2], dtype=pl.Int32),
+            "segment_name": ["Дневные будничные", "Дневные будничные"],
+            "confidence_tier": ["high_confidence", "high_confidence"],
+        }
+    )
+
+    out_base = build_incident_explanations(
+        scored_tampered, thrs, split_name="val", user_clusters=clusters
+    )
+    # 1. Холодный абонент срабатывает во всех 3 физических каналах и 0 раз в личных
+    cold_channels = set(
+        out_base.filter(pl.col("user_id") == "cold_phys")["channel"].to_list()
+    )
+    assert cold_channels == {"kinematic", "overlap", "oscillation"}
+    assert set(
+        out_base.filter(pl.col("user_id") == "cold_phys")["history_status"].to_list()
+    ) == {"abstain"}
+
+    # 2. Тёплый абонент срабатывает в личных каналах и получает контекст без дублей
+    warm_rows = out_base.filter(pl.col("user_id") == "warm_u")
+    assert {"spatial_route", "temporal_context"}.issubset(
+        set(warm_rows["channel"].to_list())
+    )
+    assert warm_rows["cluster_id"].null_count() == 0
+
+    # 3. Ретроспективный флаг is_simultaneous_start полностью игнорируется
+    out_with_flag_true = build_incident_explanations(
+        scored_tampered.with_columns(pl.lit(True).alias("is_simultaneous_start")),
+        thrs,
+        split_name="val",
+        user_clusters=clusters,
+    )
+    out_with_flag_false = build_incident_explanations(
+        scored_tampered.with_columns(pl.lit(False).alias("is_simultaneous_start")),
+        thrs,
+        split_name="val",
+        user_clusters=clusters,
+    )
+    assert out_base.equals(out_with_flag_true)
+    assert out_base.equals(out_with_flag_false)
+
+    # 4. Формулировки строго фактические + конкурирующие гипотезы (без диагнозов)
+    forbidden = (
+        "клонирование sim",
+        "sim-клон",
+        "поломка оборудования",
+        "подтверждена авария",
+        "подтверждён отказ",
+    )
+    for row in out_base.to_dicts():
+        exp = str(row["explanation"])
+        assert "Наблюдаемый сигнал:" in exp
+        assert "Конкурирующие гипотезы:" in exp
+        assert "Нельзя подтвердить" in exp
+        low = exp.lower()
+        for phrase in forbidden:
+            assert phrase not in low
+
+    # 5. Пустой вход сохраняет схему; неизвестный канал и NaN порог отвергаются
+    empty_out = build_incident_explanations(scored.head(0), thrs, split_name="test")
+    assert empty_out.is_empty()
+    assert "explanation" in empty_out.columns
+    assert "signal_availability_mode" in empty_out.columns
+    with pytest.raises(ValueError, match="Unknown anomaly channels"):
+        build_incident_explanations(scored, {"bogus": 1.0})
+    with pytest.raises(ValueError, match="NaN"):
+        build_incident_explanations(scored, {"kinematic": float("nan")})
+
+    # 6. Таблица аудита станций включает и валидные, и невалидные станции
+    audit = build_station_audit_table(st_df, topo, ref)
+    assert len(audit) == len(st_df)
+    inv_row = audit.filter(pl.col("station_id") == 5).row(0, named=True)
+    assert inv_row["audit_class"] == "invalid_coord_outside_shanghai"
+    assert inv_row["r_local_km"] is None
+    val_row = audit.filter(pl.col("station_id") == 0).row(0, named=True)
+    assert val_row["audit_class"] == "normal"
+    assert val_row["r_local_km"] > 0.0
+
+
+def test_params_yaml_anomalies_section_matches_defaults() -> None:
+    params_path = Path(__file__).resolve().parents[1] / "configs" / "params.yaml"
+    doc = yaml.safe_load(params_path.read_text(encoding="utf-8"))
+    cfg = doc["anomalies"]
+    assert cfg["topology"]["k_nn"] == 5
+    assert cfg["topology"]["spatial_decay_km"] == pytest.approx(6.0)
+    assert cfg["replay"]["coverage_factor"] == pytest.approx(1.2)
+    assert cfg["replay"]["dt_jitter_sec"] == pytest.approx(30.0)
+    assert cfg["replay"]["return_horizon_sec"] == 1800
+    assert cfg["reference"]["min_warm_sessions"] == 20
+    assert cfg["scoring"]["min_kinematic_adj_dist_km"] == pytest.approx(2.0)
+    assert cfg["scoring"]["min_kinematic_dt_sec"] == 5
+    assert cfg["calibration"]["dedup_unit"] == "day"
+    assert cfg["calibration"]["target_incidents_per_1k_user_days"] == pytest.approx(2.0)
+    assert cfg["collective"]["local_min_lam_2h"] == pytest.approx(8.0)
+    assert cfg["collective"]["local_fdr_alpha"] == pytest.approx(0.01)
+    assert cfg["collective"]["local_poisson_p_max"] == pytest.approx(5e-4)

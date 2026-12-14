@@ -84,3 +84,54 @@ session_duration:
   - 0.9
   monotonicity_fix: np.maximum(p90, p50)
   train_sample_size: 2710382
+anomalies:
+  sessions_path: data/processed/sessions.parquet
+  stations_path: data/processed/stations.parquet
+  user_clusters_path: data/artifacts/clustering/user_clusters.parquet
+  output_dir: data/artifacts/anomalies
+  metrics_path: reports/anomalies_metrics.json
+  figures_dir: reports/figures/anomalies
+  topology:
+    k_nn: 5
+    spatial_decay_km: 6.0
+  replay:
+    coverage_factor: 1.2
+    dt_jitter_sec: 30.0
+    return_horizon_sec: 1800
+  reference:
+    min_warm_sessions: 20
+    emp_ho_max_dt_sec: 600
+    emp_ho_min_users: 3
+  scoring:
+    min_kinematic_adj_dist_km: 2.0
+    min_kinematic_dt_sec: 5
+  calibration:
+    dedup_unit: day
+    target_incidents_per_1k_user_days: 2.0
+    min_threshold: 1.0e-06
+    ml_fit_ref_start: '2014-06-01T00:00:00'
+    ml_fit_start: '2014-08-01T00:00:00'
+    ml_fit_end: '2014-09-01T00:00:00'
+    thr_cal_ref_start: '2014-06-01T00:00:00'
+    thr_cal_start: '2014-09-01T00:00:00'
+    thr_cal_end: '2014-10-01T00:00:00'
+    val_ref_start: '2014-07-01T00:00:00'
+    test_ref_start: '2014-08-01T00:00:00'
+  collective:
+    blackout_silence_share_min: 0.5
+    blackout_drop_share_min: 0.8
+    blackout_min_persist_hours: 2
+    local_min_lam_2h: 8.0
+    local_fdr_alpha: 0.01
+    local_poisson_p_max: 0.0005
+    local_max_obs_ratio: 0.25
+  holiday_windows:
+  - - '2014-09-06T00:00:00'
+    - '2014-09-09T00:00:00'
+  - - '2014-10-01T00:00:00'
+    - '2014-10-08T00:00:00'
+  isoforest:
+    n_estimators: 200
+    max_samples: 512
+    max_oscillation_reversals_fit: 2
+    random_state: 42
