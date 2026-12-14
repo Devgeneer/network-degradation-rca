@@ -1007,3 +1007,154 @@ def test_params_yaml_anomalies_section_matches_defaults() -> None:
     assert cfg["collective"]["local_min_lam_2h"] == pytest.approx(8.0)
     assert cfg["collective"]["local_fdr_alpha"] == pytest.approx(0.01)
     assert cfg["collective"]["local_poisson_p_max"] == pytest.approx(5e-4)
+    assert cfg["collective"]["local_spillover_z_min"] == pytest.approx(2.0)
+
+
+def test_spatial_route_does_not_accumulate_across_trajectory_breaks() -> None:
+    st_df = _make_stations()
+    topo = build_station_topology(st_df, k_nn=3)
+    rows: list[tuple[str, datetime, datetime, int]] = []
+
+    # Два идентичных тёплых абонента: в июне знают только 0 <-> 1 (заканчивают на 0)
+    for uid in ("u_broken", "u_cont"):
+        for d in range(1, 14):
+            t0 = datetime(2014, 6, d, 10, 0)
+            rows.append((uid, t0, t0 + timedelta(minutes=2), 1))
+            rows.append((uid, t0 + timedelta(minutes=5), t0 + timedelta(minutes=7), 0))
+
+    # В июле оба делают 2 незнакомых перехода за 20 минут: 0 -> 3 и 3 -> 4,
+    # но у u_broken между ними разрыв через station_id == -1.
+    rows.extend(
+        [
+            ("u_broken", datetime(2014, 7, 1, 10, 0), datetime(2014, 7, 1, 10, 1), 0),
+            ("u_broken", datetime(2014, 7, 1, 10, 5), datetime(2014, 7, 1, 10, 6), 3),
+            (
+                "u_broken",
+                datetime(2014, 7, 1, 10, 10),
+                datetime(2014, 7, 1, 10, 11),
+                -1,
+            ),
+            ("u_broken", datetime(2014, 7, 1, 10, 14), datetime(2014, 7, 1, 10, 15), 3),
+            ("u_broken", datetime(2014, 7, 1, 10, 20), datetime(2014, 7, 1, 10, 21), 4),
+            ("u_cont", datetime(2014, 7, 1, 10, 0), datetime(2014, 7, 1, 10, 1), 0),
+            ("u_cont", datetime(2014, 7, 1, 10, 5), datetime(2014, 7, 1, 10, 6), 3),
+            ("u_cont", datetime(2014, 7, 1, 10, 14), datetime(2014, 7, 1, 10, 15), 3),
+            ("u_cont", datetime(2014, 7, 1, 10, 20), datetime(2014, 7, 1, 10, 21), 4),
+        ]
+    )
+
+    sess = pl.DataFrame(
+        rows,
+        schema={
+            "user_id": pl.String,
+            "start_time": pl.Datetime("us"),
+            "end_time": pl.Datetime("us"),
+            "station_id": pl.Int32,
+        },
+        orient="row",
+    )
+    tr = replay_causal_transitions(sess, topo, blackout_window=None)
+    ref = fit_anomaly_reference(
+        sess, tr, topo, datetime(2014, 6, 1), datetime(2014, 7, 1), min_warm_sessions=20
+    )
+    sc = score_transitions(
+        tr.filter(pl.col("start_time") >= datetime(2014, 7, 1)), ref, topo
+    )
+
+    br_trs = sc.filter(
+        (pl.col("user_id") == "u_broken") & (pl.col("event_kind") == "transition")
+    ).sort("t_s")
+    co_trs = sc.filter(
+        (pl.col("user_id") == "u_cont") & (pl.col("event_kind") == "transition")
+    ).sort("t_s")
+    assert len(br_trs) == 2
+    assert len(co_trs) == 2
+
+    # Разрыв -1 увеличивает segment_id, а непрерывная цепь сохраняет один segment_id
+    assert br_trs["segment_id"][0] < br_trs["segment_id"][1]
+    assert co_trs["segment_id"][0] == co_trs["segment_id"][1]
+
+    # После разрыва -1 второй переход НЕ накапливает первый!
+    hop1 = float(br_trs["hop_spatial_surprise"][0])
+    hop2 = float(br_trs["hop_spatial_surprise"][1])
+    assert hop1 > 0.0
+    assert hop2 > 0.0
+    assert float(br_trs["spatial_route_score"][1]) == pytest.approx(hop2, rel=1e-9)
+    assert float(co_trs["spatial_route_score"][1]) == pytest.approx(
+        hop1 + hop2, rel=1e-9
+    )
+
+
+def test_neighbor_spillover_rejects_balanced_noise_and_detects_real_lift() -> None:
+    st_df = _make_stations()
+    topo = build_station_topology(st_df, k_nn=3)
+    rows: list[tuple[str, datetime, datetime, int]] = []
+
+    # Все 30 дней июня: БС 0 (8 стартов/ч -> lam_2h=16), соседи БС 1 и БС 2 (по 6/ч)
+    for d in range(1, 31):
+        for hr in (10, 11):
+            for k in range(8):
+                ts = datetime(2014, 6, d, hr, k, 0)
+                rows.append((f"u0_{k}", ts, ts + timedelta(minutes=2), 0))
+            for k in range(6):
+                ts1 = datetime(2014, 6, d, hr, 20 + k, 0)
+                rows.append((f"u1_{k}", ts1, ts1 + timedelta(minutes=2), 1))
+                ts2 = datetime(2014, 6, d, hr, 40 + k, 0)
+                rows.append((f"u2_{k}", ts2, ts2 + timedelta(minutes=2), 2))
+
+    # 1 июля 10–12ч: БС 0 упала в 0, у соседей баланс шума: БС 1 (+6), БС 2 (-6)
+    for hr in (10, 11):
+        for k in range(9):  # 9/ч * 2ч = 18 (+6 относительно lam_2h=12)
+            ts1 = datetime(2014, 7, 1, hr, k, 0)
+            rows.append((f"n1_{k}", ts1, ts1 + timedelta(minutes=2), 1))
+        for k in range(3):  # 3/ч * 2ч = 6 (-6 относительно lam_2h=12)
+            ts2 = datetime(2014, 7, 1, hr, 30 + k, 0)
+            rows.append((f"n2_{k}", ts2, ts2 + timedelta(minutes=2), 2))
+
+    # 2 июля 10–12ч: БС 0 упала в 0, реальный переток +16 стартов на БС 1, БС 2 на базе
+    for hr in (10, 11):
+        for k in range(14):  # 14/ч * 2ч = 28 (+16)
+            ts1 = datetime(2014, 7, 2, hr, k, 0)
+            rows.append((f"s1_{k}", ts1, ts1 + timedelta(minutes=2), 1))
+        for k in range(6):  # 6/ч * 2ч = 12 (0)
+            ts2 = datetime(2014, 7, 2, hr, 30 + k, 0)
+            rows.append((f"s2_{k}", ts2, ts2 + timedelta(minutes=2), 2))
+
+    sess = pl.DataFrame(
+        rows,
+        schema={
+            "user_id": pl.String,
+            "start_time": pl.Datetime("us"),
+            "end_time": pl.Datetime("us"),
+            "station_id": pl.Int32,
+        },
+        orient="row",
+    )
+    emp_nbrs = frozenset({(0, 1), (1, 0), (0, 2), (2, 0)})
+    _, outages = detect_collective_network_events(
+        sess,
+        topo,
+        datetime(2014, 6, 1),
+        datetime(2014, 7, 1),
+        datetime(2014, 7, 1, 10, 0),
+        datetime(2014, 7, 2, 12, 0),
+        emp_nbr_pairs=emp_nbrs,
+        local_min_lam_2h=8.0,
+        local_fdr_alpha=0.05,
+        local_poisson_p_max=5e-4,
+        local_spillover_z_min=2.0,
+    )
+
+    day1 = outages.filter(
+        (pl.col("station_id") == 0) & (pl.col("hr_bin") == datetime(2014, 7, 1, 11, 0))
+    ).row(0, named=True)
+    assert day1["neighbor_excess_2h"] == pytest.approx(0.0)
+    assert day1["neighbor_spillover_z"] == pytest.approx(0.0)
+    assert day1["has_neighbor_spillover"] is False
+
+    day2 = outages.filter(
+        (pl.col("station_id") == 0) & (pl.col("hr_bin") == datetime(2014, 7, 2, 11, 0))
+    ).row(0, named=True)
+    assert day2["neighbor_excess_2h"] == pytest.approx(16.0)
+    assert day2["neighbor_spillover_z"] > 3.0
+    assert day2["has_neighbor_spillover"] is True

@@ -125,6 +125,7 @@ anomalies:
     local_fdr_alpha: 0.01
     local_poisson_p_max: 0.0005
     local_max_obs_ratio: 0.25
+    local_spillover_z_min: 2.0
   holiday_windows:
   - - '2014-09-06T00:00:00'
     - '2014-09-09T00:00:00'

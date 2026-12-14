@@ -278,6 +278,7 @@ def replay_causal_transitions(
         "aba_dist_km": pl.Float64,
         "is_rollover_window": pl.Int8,
         "event_kind": pl.String,
+        "segment_id": pl.Int32,
     }
 
     def _empty_replay() -> pl.DataFrame:
@@ -455,6 +456,7 @@ def replay_causal_transitions(
             last_ts = -1
             last_te = -1
             prev_batch_ts: int | None = None
+            segment_id = 0
             sw_q: deque[tuple[int, int, int]] = deque()
             st_q: deque[tuple[int, int]] = deque()
             run_hist: list[tuple[int, int, int]] = []
@@ -485,6 +487,7 @@ def replay_causal_transitions(
                     st_q.clear()
                     last_st = last_ts = last_te = -1
                     run_hist.clear()
+                    segment_id += 1
                     if is_blk:
                         prev_batch_ts = ts
                         continue
@@ -503,6 +506,7 @@ def replay_causal_transitions(
 
                 # Ветка A: одновременный старт на 2+ разных валидных БС
                 if len(valid_in_batch) >= 2:
+                    segment_id += 1
                     sa, sb, best_d, best_r, best_exc = _best_overlap_pair(
                         valid_in_batch, open_counts
                     )
@@ -533,6 +537,7 @@ def replay_causal_transitions(
                             0.0,
                             _is_rollover_minute(sod),
                             "simultaneous_multi_bs",
+                            segment_id,
                         )
                     )
                     for st_v, te_v in zip(sts_raw, tes_raw, strict=True):
@@ -544,10 +549,12 @@ def replay_causal_transitions(
                     sw_q.clear()
                     st_q.clear()
                     run_hist.clear()
+                    segment_id += 1
                     continue
 
                 # Ветка B: батч содержит неизвестную (-1) / невалидную БС
                 if has_invalid_in_batch or not valid_in_batch:
+                    segment_id += 1
                     if len(valid_in_batch) == 1:
                         st_v1 = valid_in_batch[0]
                         sa, sb, best_d, best_r, best_exc = _best_overlap_pair(
@@ -581,6 +588,7 @@ def replay_causal_transitions(
                                     0.0,
                                     _is_rollover_minute(sod),
                                     "active_overlap_only",
+                                    segment_id,
                                 )
                             )
                         else:
@@ -611,6 +619,7 @@ def replay_causal_transitions(
                                     0.0,
                                     _is_rollover_minute(sod),
                                     "observation",
+                                    segment_id,
                                 )
                             )
                         for st_v, te_v in zip(sts_raw, tes_raw, strict=True):
@@ -622,6 +631,7 @@ def replay_causal_transitions(
                     sw_q.clear()
                     st_q.clear()
                     run_hist.clear()
+                    segment_id += 1
                     continue
 
                 # Ветка C: одиночная валидная станция st_id
@@ -662,6 +672,7 @@ def replay_causal_transitions(
                                 0.0,
                                 _is_rollover_minute(sod),
                                 "active_overlap_only",
+                                segment_id,
                             )
                         )
                     else:
@@ -692,6 +703,7 @@ def replay_causal_transitions(
                                 0.0,
                                 _is_rollover_minute(sod),
                                 "observation",
+                                segment_id,
                             )
                         )
                     if last_st == st_id and run_hist:
@@ -769,6 +781,7 @@ def replay_causal_transitions(
                         aba_km,
                         _is_rollover_minute(sod),
                         "transition",
+                        segment_id,
                     )
                 )
 
@@ -1296,6 +1309,9 @@ def score_transitions(
     # (включая `observation` на той же БС, чтобы ночные подключения не терялись).
     temporal_context_score = np.where(is_warm, time_surp_vs_st, np.nan)
 
+    has_seg = "segment_id" in e.columns
+    roll_group: list[str] = ["user_id", "segment_id"] if has_seg else ["user_id"]
+
     scored = e.with_columns(
         pl.Series("history_status", history_status, dtype=pl.String),
         pl.Series("d_nearest_known_km", d_nearest, dtype=pl.Float64),
@@ -1318,19 +1334,20 @@ def score_transitions(
         pl.col("n_switches_1h").cast(pl.Float64).log1p().alias("log_switches_1h"),
         pl.col("n_reversals_1h").cast(pl.Float64).log1p().alias("log_reversals_1h"),
         pl.Series("log_d_nearest", np.log1p(d_near_fill), dtype=pl.Float64),
-    ).sort(["user_id", "start_time", "event_kind"])
+    ).sort([*roll_group, "start_time", "event_kind"])
 
-    # Скользящая 2-часовая сумма по (user_id, start_time) — строго каузальная
+    # Скользящая 2-часовая сумма по непрерывному сегменту траектории (без накопления
+    # через разрывы `-1`, невалидные БС, blackout и simultaneous_multi_bs)
     sp_roll = (
-        scored.rolling(index_column="start_time", period="2h", group_by="user_id")
+        scored.rolling(index_column="start_time", period="2h", group_by=roll_group)
         .agg(pl.col("hop_spatial_surprise").sum().alias("_spatial_2h"))
-        .select("user_id", "start_time", "_spatial_2h")
-        .unique(subset=["user_id", "start_time"], keep="last")
+        .select(*roll_group, "start_time", "_spatial_2h")
+        .unique(subset=[*roll_group, "start_time"], keep="last")
     )
     return (
         scored.join(
             sp_roll,
-            on=["user_id", "start_time"],
+            on=[*roll_group, "start_time"],
             how="left",
             maintain_order="left",
         )
@@ -1483,6 +1500,7 @@ def detect_collective_network_events(
     local_fdr_alpha: float = 0.01,
     local_poisson_p_max: float = 5e-4,
     local_max_obs_ratio: float = 0.25,
+    local_spillover_z_min: float = 2.0,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Трёхклассовый каузальный детектор уровня сети (`станция × час`):
     1. `collector_blackout` / `collector_blackout_suspect` (строго каузальный
@@ -1708,6 +1726,7 @@ def detect_collective_network_events(
         "p_poisson": pl.Float64,
         "q_fdr": pl.Float64,
         "neighbor_excess_2h": pl.Float64,
+        "neighbor_spillover_z": pl.Float64,
         "has_neighbor_spillover": pl.Boolean,
     }
 
@@ -1756,15 +1775,16 @@ def detect_collective_network_events(
         .with_columns((pl.col("obs_2h") - pl.col("lam_2h")).alias("delta_2h"))
     )
 
-    delta_2h_lookup: dict[tuple[int, datetime], float] = {}
-    for sid, hb, dl in zip(
+    st_2h_lookup: dict[tuple[int, datetime], tuple[float, float]] = {}
+    for sid, hb, o2, l2 in zip(
         st_grid["station_id"].to_list(),
         st_grid["hr_bin"].to_list(),
-        st_grid["delta_2h"].to_list(),
+        st_grid["obs_2h"].to_list(),
+        st_grid["lam_2h"].to_list(),
         strict=True,
     ):
-        if dl is not None:
-            delta_2h_lookup[(int(sid), hb)] = float(dl)
+        if o2 is not None and l2 is not None:
+            st_2h_lookup[(int(sid), hb)] = (float(o2), float(l2))
 
     # Все M тестируемых гипотез (station_id, hr_bin >= eval_start) БЕЗ предварительной
     # фильтрации по obs_2h — чтобы поправка BH-FDR учитывала полную множественность!
@@ -1803,23 +1823,37 @@ def detect_collective_network_events(
     if cands.is_empty():
         return hourly_out, pl.DataFrame(schema=out_schema)
 
-    nbr_excess = []
+    # Знаковый чистый переток по всем соседям + пуассоновский z-скор (исключает
+    # смещение вверх от суммирования положительных частей шума max(0, delta))
+    nbr_excess: list[float] = []
+    nbr_z: list[float] = []
     for sid, hb in zip(
         cands["station_id"].to_list(), cands["hr_bin"].to_list(), strict=True
     ):
         nbrs = nbr_map.get(int(sid), [])
-        nbr_excess.append(
-            sum(max(0.0, delta_2h_lookup.get((nb, hb), 0.0)) for nb in nbrs)
-        )
+        obs_sum = 0.0
+        lam_sum = 0.0
+        for nb in nbrs:
+            pair = st_2h_lookup.get((nb, hb))
+            if pair is not None:
+                obs_sum += pair[0]
+                lam_sum += pair[1]
+        net_exc = obs_sum - lam_sum
+        nbr_excess.append(net_exc)
+        nbr_z.append(net_exc / math.sqrt(max(lam_sum, 1.0)))
 
     local_outages = (
         cands.with_columns(
-            pl.Series("neighbor_excess_2h", nbr_excess, dtype=pl.Float64)
+            pl.Series("neighbor_excess_2h", nbr_excess, dtype=pl.Float64),
+            pl.Series("neighbor_spillover_z", nbr_z, dtype=pl.Float64),
         )
         .with_columns(
             (
-                pl.col("neighbor_excess_2h")
-                >= 0.25 * (pl.col("lam_2h") - pl.col("obs_2h"))
+                (
+                    pl.col("neighbor_excess_2h")
+                    >= 0.25 * (pl.col("lam_2h") - pl.col("obs_2h"))
+                )
+                & (pl.col("neighbor_spillover_z") >= local_spillover_z_min)
             ).alias("has_neighbor_spillover")
         )
         .select(
@@ -1830,6 +1864,7 @@ def detect_collective_network_events(
             "p_poisson",
             "q_fdr",
             "neighbor_excess_2h",
+            "neighbor_spillover_z",
             "has_neighbor_spillover",
         )
     )
