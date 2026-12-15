@@ -1,10 +1,9 @@
-"""Ядро демонстрационного ноутбука `009_demo_showcase.ipynb`.
+"""Загрузка, валидация входов и выборка примеров для ноутбука `009_demo_showcase.ipynb`.
 
-Модуль не читает файлы с диска при импорте и не переобучает модели:
-он проверяет наличие и схемы готовых таблиц и отчётов по всем обязательным
-задачам ТЗ, явно различает природу данных (факт, прогноз модели, базовый
-ориентир, сигнал детектора, оценка/гипотеза, искусственный пример) и строит
-чистые выборки для графиков и таблиц без подмены отсутствующих данных.
+Модуль проверяет наличие и обязательные поля готовых таблиц и сводных JSON-отчётов,
+различает природу данных (факт журнала, прогноз модели, базовый ориентир, сигнал
+детектора, оценка/гипотеза, искусственный сценарий) и формирует выборки без
+подстановки вымышленных значений.
 """
 
 from __future__ import annotations
@@ -19,6 +18,8 @@ from typing import Any, Literal
 
 import polars as pl
 import yaml
+
+from telecom_ml.config import load_common_config
 
 type ArtifactState = Literal[
     "ok",
@@ -154,10 +155,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         unit_label="сессии / станции",
         producer_hint="python -m telecom_ml.etl",
     ),
-    # --- Пункт 3 ТЗ: Кластеризация пользователей (4) ---
+    # --- Поведенческие сегменты абонентов (4) ---
     ArtifactSpec(
         key="clustering_profiles",
-        stage="3. Кластеризация пользователей",
+        stage="Поведенческие сегменты абонентов",
         task_title="Профили сегментов абонентов",
         rel_path="data/artifacts/clustering/cluster_profiles.parquet",
         fmt="parquet",
@@ -178,7 +179,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="clustering_users",
-        stage="3. Кластеризация пользователей",
+        stage="Поведенческие сегменты абонентов",
         task_title="Разметка абонентов по сегментам",
         rel_path="data/artifacts/clustering/user_clusters.parquet",
         fmt="parquet",
@@ -189,7 +190,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="clustering_towers",
-        stage="3. Кластеризация пользователей",
+        stage="Поведенческие сегменты абонентов",
         task_title="Доминирующий сегмент на базовых станциях",
         rel_path="data/artifacts/clustering/tower_dominant_clusters.parquet",
         fmt="parquet",
@@ -206,7 +207,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="clustering_metrics",
-        stage="3. Кластеризация пользователей",
+        stage="Поведенческие сегменты абонентов",
         task_title="Метрики кластеризации",
         rel_path="reports/clustering_metrics.json",
         fmt="json",
@@ -230,10 +231,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         unit_label="ARI / Silhouette",
         producer_hint="notebooks/003_user_clustering.ipynb",
     ),
-    # --- Пункт 1 ТЗ: Длительность сессии (3) ---
+    # --- Длительность сессии (3) ---
     ArtifactSpec(
         key="duration_demo",
-        stage="1. Длительность сессии",
+        stage="Длительность сессии",
         task_title="Примеры прогноза длительности сессии",
         rel_path="data/artifacts/session_duration/demo_examples.csv",
         fmt="csv",
@@ -256,7 +257,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="duration_test",
-        stage="1. Длительность сессии",
+        stage="Длительность сессии",
         task_title="Прогнозы длительности сессии (Test)",
         rel_path="data/artifacts/session_duration/test_predictions.parquet",
         fmt="parquet",
@@ -279,7 +280,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="duration_metrics",
-        stage="1. Длительность сессии",
+        stage="Длительность сессии",
         task_title="Метрики прогноза длительности",
         rel_path="reports/session_duration_metrics.json",
         fmt="json",
@@ -297,10 +298,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         producer_hint="notebooks/004_duration_sec.ipynb",
         nested_json_keys=True,
     ),
-    # --- Пункт 1 ТЗ: Следующая базовая станция (3) ---
+    # --- Следующая базовая станция (3) ---
     ArtifactSpec(
         key="next_station_sample",
-        stage="1. Следующая станция",
+        stage="Следующая станция",
         task_title="Выборка прогнозов следующей БС",
         rel_path="data/artifacts/next_station/predictions_sample.parquet",
         fmt="parquet",
@@ -325,7 +326,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="next_station_test",
-        stage="1. Следующая станция",
+        stage="Следующая станция",
         task_title="Полные прогнозы следующей БС (Test)",
         rel_path="data/artifacts/next_station/test_predictions.parquet",
         fmt="parquet",
@@ -350,7 +351,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="next_station_metrics",
-        stage="1. Следующая станция",
+        stage="Следующая станция",
         task_title="Метрики прогноза следующей БС",
         rel_path="reports/next_station_metrics.json",
         fmt="json",
@@ -390,11 +391,11 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         unit_label="Hit Rate @1/@3/@5",
         producer_hint="notebooks/005_next_station.ipynb",
     ),
-    # --- Пункт 2 ТЗ: Загруженность вышки (3) ---
+    # --- Почасовая активность вышек (3) ---
     ArtifactSpec(
         key="tower_load_test",
-        stage="2. Загруженность вышки",
-        task_title="Почасовой прогноз загруженности БС (Test)",
+        stage="Почасовая активность вышек",
+        task_title="Почасовой прогноз активности БС (Test)",
         rel_path="data/artifacts/tower_load/test_predictions.parquet",
         fmt="parquet",
         required_fields=(
@@ -413,8 +414,8 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="tower_load_demo",
-        stage="2. Загруженность вышки",
-        task_title="Примеры прогноза загруженности БС",
+        stage="Почасовая активность вышек",
+        task_title="Примеры прогноза активности БС",
         rel_path="data/artifacts/tower_load/demo_examples.csv",
         fmt="csv",
         required_fields=(
@@ -432,8 +433,8 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="tower_load_metrics",
-        stage="2. Загруженность вышки",
-        task_title="Метрики загруженности БС",
+        stage="Почасовая активность вышек",
+        task_title="Метрики почасовой активности БС",
         rel_path="reports/tower_load_metrics.json",
         fmt="json",
         required_fields=(
@@ -454,10 +455,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         producer_hint="notebooks/006_tower_load.ipynb",
         nested_json_keys=True,
     ),
-    # --- Пункт 4 ТЗ: Аномалии передвижений (6) ---
+    # --- Аномалии передвижений и коллективный слой (6) ---
     ArtifactSpec(
         key="anomalies_audit",
-        stage="4. Аномалии передвижений",
+        stage="Аномалии передвижений",
         task_title="Аудит справочника БС (охват и быстрые пары)",
         rel_path="data/artifacts/anomalies/station_audit.parquet",
         fmt="parquet",
@@ -473,7 +474,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_user_test",
-        stage="4. Аномалии передвижений",
+        stage="Аномалии передвижений",
         task_title="Сигналы аномалий передвижений (Test)",
         rel_path="data/artifacts/anomalies/test_user_incidents.parquet",
         fmt="parquet",
@@ -502,7 +503,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_collective_val",
-        stage="4. Аномалии передвижений",
+        stage="Аномалии передвижений",
         task_title="Коллективный часовой слой (Validation, включая сбой сбора)",
         rel_path="data/artifacts/anomalies/val_collective_hourly.parquet",
         fmt="parquet",
@@ -521,7 +522,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_collective_test",
-        stage="4. Аномалии передвижений",
+        stage="Аномалии передвижений",
         task_title="Коллективный часовой слой (Test)",
         rel_path="data/artifacts/anomalies/test_collective_hourly.parquet",
         fmt="parquet",
@@ -539,7 +540,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_outages_test",
-        stage="4. Аномалии передвижений",
+        stage="Аномалии передвижений",
         task_title="Локальные провалы стартов на базовых станциях (Test)",
         rel_path="data/artifacts/anomalies/test_local_outages.parquet",
         fmt="parquet",
@@ -559,7 +560,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_metrics",
-        stage="4. Аномалии передвижений",
+        stage="Аномалии передвижений",
         task_title="Метрики поиска аномалий и проверочных сценариев",
         rel_path="reports/anomalies_metrics.json",
         fmt="json",
@@ -577,6 +578,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
             "synthetic/s1_med_8_12_nn_spill100_drop100_recall",
             "synthetic/s1_high_12p_nn_spill100_drop100_recall",
             "synthetic/s2_foreign_route_2h_spatial_route_recall",
+            "synthetic/s2_foreign_route_2h_ml_isoforest_recall",
             "synthetic/s3_night_shift_uncond_temporal_context_recall",
             "synthetic/s3_night_n0_ref400p_temporal_recall",
             "synthetic/s4_pingpong_ab_oscillation_recall",
@@ -588,10 +590,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         unit_label="инциденты / полнота / доля ложных срабатываний",
         producer_hint="notebooks/007_anomalies.ipynb",
     ),
-    # --- Пункт 5 ТЗ: Простои вышек и раннее предупреждение (3) ---
+    # --- Тишина вышек и раннее предупреждение (3) ---
     ArtifactSpec(
         key="downtime_ew_test",
-        stage="5. Простои и раннее предупреждение",
+        stage="Тишина вышек и раннее предупреждение",
         task_title="Сигналы раннего предупреждения о тишине БС (Test)",
         rel_path="data/artifacts/downtime/test_early_warning_signals.parquet",
         fmt="parquet",
@@ -633,7 +635,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="downtime_pred_test",
-        stage="5. Простои и раннее предупреждение",
+        stage="Тишина вышек и раннее предупреждение",
         task_title="Пошаговые прогнозы остатка тишины БС (Test)",
         rel_path="data/artifacts/downtime/test_model_predictions.parquet",
         fmt="parquet",
@@ -660,7 +662,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="downtime_metrics",
-        stage="5. Простои и раннее предупреждение",
+        stage="Тишина вышек и раннее предупреждение",
         task_title="Метрики прогноза тишины и раннего предупреждения",
         rel_path="reports/downtime_metrics.json",
         fmt="json",
@@ -669,6 +671,8 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
             "test/all/catboost_v1/mae_min",
             "test/station_group/active/B2/mae_min",
             "test/station_group/active/catboost_v1/mae_min",
+            "test/station_group/active/B2/episode_mae_min",
+            "test/station_group/active/catboost_v1/episode_mae_min",
             "test/in_split/early_warning/km_reactive/f1",
             "test/in_split/early_warning/km_reactive/precision",
             "test/in_split/early_warning/km_reactive/recall",
@@ -678,8 +682,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
             "test/in_split/early_warning/b2_two_tier/watch_precision",
             "test/in_split/early_warning/b2_two_tier/watch_early_recall",
             "test/in_split/early_warning/b2_two_tier/watch_strictly_before_p90_recall",
+            "test/in_split/early_warning/b2_two_tier/n_alerts_all",
             "test/in_split/early_warning/catboost_two_tier/n_episodes",
             "test/in_split/early_warning/catboost_two_tier/n_known_episodes",
+            "test/in_split/early_warning/catboost_two_tier/n_alerts_all",
             "test/in_split/early_warning/catboost_two_tier/f1",
             "test/in_split/early_warning/catboost_two_tier/precision",
             "test/in_split/early_warning/catboost_two_tier/recall",
@@ -712,8 +718,26 @@ def find_repo_root(start: Path | None = None) -> Path:
     return base
 
 
+def _load_optional_common_splits(
+    root: Path,
+) -> tuple[int, datetime, datetime]:
+    """Читает `seed`, `val_end` и `right_censor_start` через `load_common_config`."""
+    cfg_path = root / "configs" / "params.yaml"
+    if cfg_path.is_file():
+        doc = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict) and "common" in doc:
+            common = load_common_config(cfg_path)
+            return (
+                common.seed,
+                common.splits.val_end,
+                common.splits.right_censor_start,
+            )
+    return (42, datetime(2014, 11, 1, 0, 0, 0), datetime(2014, 11, 30, 21, 0, 0))
+
+
 def load_demo_config(root: Path) -> DemoConfig:
-    """Читает секцию `demo:` из `configs/params.yaml` с дефолтами."""
+    """Читает секцию `demo:` из `configs/params.yaml` с дефолтами из `common`."""
+    default_seed, _, _ = _load_optional_common_splits(root)
     cfg_path = root / "configs" / "params.yaml"
     doc: dict[str, Any] = {}
     if cfg_path.is_file():
@@ -727,7 +751,7 @@ def load_demo_config(root: Path) -> DemoConfig:
     )
     return DemoConfig(
         figures_dir=Path(str(raw.get("figures_dir", "reports/figures/demo"))),
-        seed=int(raw.get("seed", 42)),
+        seed=int(raw.get("seed", default_seed)),
         tower_load_hero_station_id=int(raw.get("tower_load_hero_station_id", 520)),
         tower_load_window_start=datetime.fromisoformat(
             str(raw.get("tower_load_window_start", "2014-11-17T00:00:00"))
@@ -1032,6 +1056,9 @@ def compute_blind_zone_counters(
         "nov_test_717h_total": None,
         "nov_test_717h_neg1": None,
         "nov_test_717h_neg1_share": None,
+        "nov_test_717h_valid_coord_share": None,
+        "nov_test_717h_imputed_coord_share": None,
+        "nov_test_717h_unmapped_coord_share": None,
         "duration_test_total": None,
         "duration_test_neg1": None,
         "duration_test_neg1_share": None,
@@ -1053,8 +1080,24 @@ def compute_blind_zone_counters(
         out["right_censored_rows"] = int(etl["right_censored_window_rows"])
 
     if statuses["sessions_index"].is_ok:
-        val_end = datetime(2014, 11, 1, 0, 0, 0)
-        rc_start = datetime(2014, 11, 30, 21, 0, 0)
+        _, val_end, rc_start = _load_optional_common_splits(root)
+        valid_ids: list[int] = []
+        imputed_ids: list[int] = []
+        if statuses["stations"].is_ok:
+            st_df = pl.read_parquet(root / ARTIFACT_BY_KEY["stations"].rel_path).filter(
+                pl.col("station_id") >= 0
+            )
+            has_valid = pl.col("is_valid_shanghai_coord").fill_null(False)
+            valid_ids = st_df.filter(
+                has_valid
+                & pl.col("latitude").is_finite()
+                & pl.col("longitude").is_finite()
+            )["station_id"].to_list()
+            imputed_ids = st_df.filter(
+                (~has_valid)
+                & pl.col("imputed_lat").is_finite()
+                & pl.col("imputed_lon").is_finite()
+            )["station_id"].to_list()
         agg = (
             pl.scan_parquet(root / ARTIFACT_BY_KEY["sessions_index"].rel_path)
             .filter(
@@ -1063,14 +1106,24 @@ def compute_blind_zone_counters(
             .select(
                 pl.len().alias("total"),
                 (pl.col("station_id") == -1).sum().alias("neg1"),
+                pl.col("station_id").is_in(valid_ids).sum().alias("valid"),
+                pl.col("station_id").is_in(imputed_ids).sum().alias("imp"),
             )
             .collect()
         )
         t_nov = int(agg["total"].item())
         n_nov = int(agg["neg1"].item())
+        v_nov = int(agg["valid"].item())
+        i_nov = int(agg["imp"].item())
         out["nov_test_717h_total"] = t_nov
         out["nov_test_717h_neg1"] = n_nov
         out["nov_test_717h_neg1_share"] = n_nov / t_nov if t_nov > 0 else 0.0
+        if statuses["stations"].is_ok and t_nov > 0:
+            out["nov_test_717h_imputed_coord_share"] = i_nov / t_nov
+            out["nov_test_717h_valid_coord_share"] = v_nov / t_nov
+            out["nov_test_717h_unmapped_coord_share"] = (
+                t_nov - n_nov - v_nov - i_nov
+            ) / t_nov
 
     if statuses["duration_test"].is_ok:
         agg_d = (
@@ -1307,11 +1360,12 @@ def select_duration_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
             & (pl.col("duration_sec") <= 9000),
         ),
         (
-            "Потолок 3 ч (ограничение лога)",
-            pl.col("is_max_duration") & (pl.col("station_id") >= 0),
+            "Характерная отметка 3 ч",
+            pl.col("duration_sec").is_between(10795, 10805)
+            & (pl.col("station_id") >= 0),
         ),
         (
-            "Срез биллинга 07:00 / 23:00",
+            "Срез 07:00 / 23:00",
             pl.col("is_cut_0659") | pl.col("is_cut_2259"),
         ),
         (
@@ -1321,11 +1375,15 @@ def select_duration_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
     ]
 
     picked: list[pl.DataFrame] = []
-    for label, cond in buckets:
-        cand = lf.filter(cond).head(250).collect()
-        if cand.height == 0:
+    for idx, (label, cond) in enumerate(buckets):
+        row = (
+            lf.filter(cond)
+            .sort(pl.struct("user_id", "start_time").hash(seed=seed + idx))
+            .head(1)
+            .collect()
+        )
+        if row.height == 0:
             continue
-        row = cand.sample(n=1, seed=seed) if cand.height > 1 else cand
         picked.append(row.with_columns(pl.lit(label).alias("case_label")))
 
     if not picked:
@@ -1335,13 +1393,13 @@ def select_duration_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
 
 
 def select_next_station_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
-    """Отбирает показательные примеры прогноза следующей станции из ноября."""
+    """Отбирает иллюстративные примеры прогноза следующей БС по всему ноябрю."""
     path = root / ARTIFACT_BY_KEY["next_station_test"].rel_path
     lf = pl.scan_parquet(path)
 
     buckets: list[tuple[str, pl.Expr]] = [
         (
-            "Смена вышки: точное попадание (Top-1)",
+            "Смена station_id: попадание в Top-1",
             pl.col("is_moved")
             & (pl.col("history_status") == "warm_user")
             & pl.col("hit_at_1")
@@ -1351,34 +1409,38 @@ def select_next_station_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
             ),
         ),
         (
-            "Смена вышки: попадание в Top-3",
+            "Смена station_id: попадание в Top-3",
             pl.col("is_moved")
             & (pl.col("history_status") == "warm_user")
             & (~pl.col("hit_at_1"))
             & pl.col("hit_at_3"),
         ),
         (
-            "Новый абонент (без истории переходов)",
+            "Нет истории переходов в обучении",
             pl.col("is_moved") & (pl.col("history_status") == "unseen_user"),
         ),
         (
-            "Промах мимо пятёрки кандидатов",
+            "Смена station_id: промах мимо Top-5",
             pl.col("is_moved")
             & (pl.col("history_status") == "warm_user")
             & (~pl.col("hit_at_5")),
         ),
         (
-            "Повтор текущей вышки",
+            "Повтор текущей station_id",
             (~pl.col("is_moved")) & pl.col("hit_at_1"),
         ),
     ]
 
     picked: list[pl.DataFrame] = []
     for idx, (label, cond) in enumerate(buckets):
-        cand = lf.filter(cond).head(300).collect()
-        if cand.height == 0:
+        row = (
+            lf.filter(cond)
+            .sort(pl.struct("user_id", "start_time").hash(seed=seed + idx))
+            .head(1)
+            .collect()
+        )
+        if row.height == 0:
             continue
-        row = cand.sample(n=1, seed=seed + idx) if cand.height > 1 else cand
         picked.append(row.with_columns(pl.lit(label).alias("case_label")))
     if not picked:
         fallback = lf.head(5).collect()
@@ -1515,11 +1577,11 @@ def load_downtime_episode_trajectory(root: Path, episode_id: str) -> pl.DataFram
 
 
 def format_downtime_ground_truth_label(is_anomalous_prolonged: bool | None) -> str:
-    """Форматирует итоговый статус паузы, не путая обрезанный край окна с нормой."""
+    """Форматирует статус паузы относительно критерия (> P90 и ≥ 120 мин)."""
     if is_anomalous_prolonged is True:
-        return "Затянувшаяся тишина (превышен порог P90 и ≥ 120 мин)"
+        return "Затяжная тишина (> P90 и ≥ 120 мин)"
     if is_anomalous_prolonged is False:
-        return "Обычная пауза (в пределах порога P90)"
+        return "Не превышает критерий затяжной тишины (≤ P90 или < 120 мин)"
     return "Окно наблюдения завершилось раньше конца паузы (цензурировано справа)"
 
 
