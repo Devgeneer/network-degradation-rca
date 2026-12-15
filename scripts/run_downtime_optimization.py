@@ -57,7 +57,7 @@ def run(root: Path, output: Path) -> None:
     protected = (
         list((root / "src/telecom_ml/tasks").glob("downtime*.py"))
         + list((root / "tests").glob("test_downtime*.py"))
-        + [root / "notebooks/010_downtime_prediction.ipynb"]
+        + [root / "notebooks/008_downtime_prediction.ipynb"]
         + list((root / "data/artifacts/downtime").glob("*"))
     )
     protected = [
