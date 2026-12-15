@@ -1,0 +1,63 @@
+{
+  "task": "tower_load",
+  "metric": "unique_users",
+  "unit": "users",
+  "aggregation_step": "1h",
+  "horizon": "1h",
+  "baseline": "seasonal_naive (lag_168)",
+  "baseline_metrics": {
+    "val": {
+      "mae": 0.4803256988055658,
+      "rmse": 0.9284327869966932,
+      "n": 1949040
+    },
+    "test": {
+      "mae": 0.45650333682137173,
+      "rmse": 0.8925152514759386,
+      "n": 1940919
+    }
+  },
+  "model": "CatBoostRegressor",
+  "model_metrics": {
+    "val": {
+      "mae": 0.3125880857352291,
+      "rmse": 0.5505947112121635,
+      "n": 1949040,
+      "improvement_pct": 34.921640355169984
+    },
+    "test": {
+      "mae": 0.30982245117484797,
+      "rmse": 0.5508274781778665,
+      "n": 1940919,
+      "improvement_pct": 32.131393971369704
+    }
+  },
+  "improvement_pct": {
+    "val": 34.921640355169984,
+    "test": 32.131393971369704
+  },
+  "mase": {
+    "val": 0.6507835964483002,
+    "test": 0.678686060286303
+  },
+  "high_activity_metrics": {
+    "val": {
+      "mae": 0.8954596713712791,
+      "rmse": 1.1334755830736054,
+      "n": 241985,
+      "improvement_pct": 37.075757681057794
+    },
+    "test": {
+      "mae": 0.9005793895165995,
+      "rmse": 1.1384616016420828,
+      "n": 241522,
+      "improvement_pct": 34.72527764828609
+    }
+  },
+  "p90_threshold_train": 2.0,
+  "train_size": 7799310,
+  "val_size": 1949040,
+  "test_size": 1940919,
+  "stations_count": 2707,
+  "global_median_train": 0.0
+}
