@@ -169,3 +169,25 @@ tower_load:
   p90_threshold_train: 2.0
   train_sample_size: 7799310
   stations_count: 2707
+
+next_station:
+  sessions_path: data/processed/sessions.parquet
+  stations_path: data/processed/stations.parquet
+  output_dir: data/artifacts/next_station
+  predictions_sample_path: data/artifacts/next_station/predictions_sample.parquet
+  metrics_path: reports/next_station_metrics.json
+  figures_dir: reports/figures/next_station
+  top_k:
+  - 1
+  - 3
+  - 5
+  max_candidates: 10
+  oof_train_end: '2014-09-01T00:00:00'
+  reranker_sample_size: 250000
+  catboost:
+    iterations: 300
+    depth: 6
+    learning_rate: 0.08
+    loss_function: Logloss
+    random_seed: 42
+
