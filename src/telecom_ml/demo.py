@@ -1,9 +1,10 @@
-"""Единое ядро витрины сценариев (Issue #11) для ноутбука 009 и Streamlit.
+"""Ядро демонстрационного ноутбука `009_demo_showcase.ipynb`.
 
 Модуль не читает файлы с диска при импорте и не переобучает модели:
-он проверяет наличие и схемы готовых таблиц/отчётов #4–#10, явно различает
-источники данных (факт, прогноз ML, бейзлайн, сигнал детектора, гипотеза,
-синтетика) и строит согласованные выборки без подмены отсутствующих данных.
+он проверяет наличие и схемы готовых таблиц и отчётов по всем обязательным
+задачам ТЗ, явно различает природу данных (факт, прогноз модели, базовый
+ориентир, сигнал детектора, оценка/гипотеза, искусственный пример) и строит
+чистые выборки для графиков и таблиц без подмены отсутствующих данных.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ type ArtifactState = Literal[
 
 
 class DataOrigin(StrEnum):
-    """Строгое разделение происхождения данных в таблицах, графиках и UI."""
+    """Разделение природы данных в таблицах и подписях графиков."""
 
     FACT = "fact"
     MODEL_FORECAST = "model_forecast"
@@ -40,26 +41,26 @@ class DataOrigin(StrEnum):
     SYNTHETIC = "synthetic"
 
     @property
-    def badge(self) -> str:
-        return ORIGIN_BADGES[self]
+    def label(self) -> str:
+        return ORIGIN_LABELS[self]
 
 
-ORIGIN_BADGES: dict[DataOrigin, str] = {
-    DataOrigin.FACT: "[Факт журнала]",
-    DataOrigin.MODEL_FORECAST: "[Прогноз ML]",
-    DataOrigin.BASELINE_FORECAST: "[Бейзлайн]",
-    DataOrigin.DETECTOR_SIGNAL: "[Сигнал детектора]",
-    DataOrigin.HYPOTHESIS: "[Гипотеза — не подтверждённая авария]",
-    DataOrigin.SYNTHETIC: "[Синтетический стресс-тест]",
+ORIGIN_LABELS: dict[DataOrigin, str] = {
+    DataOrigin.FACT: "Факт (измерено в журнале)",
+    DataOrigin.MODEL_FORECAST: "Прогноз модели",
+    DataOrigin.BASELINE_FORECAST: "Базовый ориентир",
+    DataOrigin.DETECTOR_SIGNAL: "Сигнал детектора",
+    DataOrigin.HYPOTHESIS: "Восстановленная оценка / гипотеза",
+    DataOrigin.SYNTHETIC: "Искусственный проверочный пример",
 }
 
 
 @dataclass(frozen=True)
 class ArtifactSpec:
-    """Декларативное описание одного входного артефакта или отчёта витрины."""
+    """Декларативное описание одного входного файла демонстрации."""
 
     key: str
-    task_id: str
+    stage: str
     task_title: str
     rel_path: str
     fmt: Literal["parquet", "csv", "json"]
@@ -73,7 +74,7 @@ class ArtifactSpec:
 
 @dataclass(frozen=True)
 class ArtifactStatus:
-    """Результат проверки одного входного файла витрины."""
+    """Результат проверки одного входного файла."""
 
     spec: ArtifactSpec
     state: ArtifactState
@@ -88,26 +89,25 @@ class ArtifactStatus:
 
 @dataclass(frozen=True)
 class DemoConfig:
-    """Параметры витрины из секции `demo:` в `configs/params.yaml`."""
+    """Параметры демонстрации из секции `demo:` в `configs/params.yaml`."""
 
     figures_dir: Path
     seed: int
     tower_load_hero_station_id: int
     tower_load_window_start: datetime
     tower_load_window_end: datetime
-    coherent_agreement_station_id: int
-    coherent_agreement_date: str
-    coherent_counterexample_station_id: int
-    coherent_counterexample_date: str
+    downtime_contrast_station_id: int
+    downtime_contrast_window_start: datetime
+    downtime_contrast_window_end: datetime
     downtime_preferred_stations: tuple[int, ...]
     downtime_preferred_episode_id: str
 
 
 ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
-    # --- Общие входы (3) ---
+    # --- Подготовка данных (3) ---
     ArtifactSpec(
         key="stations",
-        task_id="common",
+        stage="Подготовка данных",
         task_title="Справочник базовых станций",
         rel_path="data/processed/stations.parquet",
         fmt="parquet",
@@ -120,26 +120,26 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
             "imputed_lon",
             "imputation_neighbors",
         ),
-        period_label="2014-06-01 .. 2014-12-01 (6 мес.)",
+        period_label="Июнь–ноябрь 2014 (6 мес.)",
         unit_label="градусы WGS84 / число соседей",
         producer_hint="python -m telecom_ml.etl",
     ),
     ArtifactSpec(
         key="sessions_index",
-        task_id="common",
-        task_title="Очищенный журнал сессий (для точного счётчика -1 в Test)",
+        stage="Подготовка данных",
+        task_title="Очищенный журнал сессий",
         rel_path="data/processed/sessions.parquet",
         fmt="parquet",
         required_fields=("start_time", "end_time", "station_id", "user_id"),
-        period_label="2014-06-01 .. 2014-12-01 (6 мес.)",
+        period_label="Июнь–ноябрь 2014 (6 мес.)",
         unit_label="сессии",
         producer_hint="python -m telecom_ml.etl",
         optional=True,
     ),
     ArtifactSpec(
         key="etl_report",
-        task_id="#4",
-        task_title="Отчёт ETL и качества данных",
+        stage="Подготовка данных",
+        task_title="Сводка качества данных ETL",
         rel_path="reports/etl_report.json",
         fmt="json",
         required_fields=(
@@ -150,14 +150,14 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
             "blackout_rows",
             "right_censored_window_rows",
         ),
-        period_label="2014-06-01 .. 2014-12-01 (6 мес.)",
+        period_label="Июнь–ноябрь 2014 (6 мес.)",
         unit_label="сессии / станции",
         producer_hint="python -m telecom_ml.etl",
     ),
-    # --- #8 Кластеризация абонентов (4) ---
+    # --- Пункт 3 ТЗ: Кластеризация пользователей (4) ---
     ArtifactSpec(
         key="clustering_profiles",
-        task_id="#8",
+        stage="3. Кластеризация пользователей",
         task_title="Профили сегментов абонентов",
         rel_path="data/artifacts/clustering/cluster_profiles.parquet",
         fmt="parquet",
@@ -178,7 +178,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="clustering_users",
-        task_id="#8",
+        stage="3. Кластеризация пользователей",
         task_title="Разметка абонентов по сегментам",
         rel_path="data/artifacts/clustering/user_clusters.parquet",
         fmt="parquet",
@@ -189,7 +189,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="clustering_towers",
-        task_id="#8",
+        stage="3. Кластеризация пользователей",
         task_title="Доминирующий сегмент на базовых станциях",
         rel_path="data/artifacts/clustering/tower_dominant_clusters.parquet",
         fmt="parquet",
@@ -206,7 +206,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="clustering_metrics",
-        task_id="#8",
+        stage="3. Кластеризация пользователей",
         task_title="Метрики кластеризации",
         rel_path="reports/clustering_metrics.json",
         fmt="json",
@@ -230,10 +230,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         unit_label="ARI / Silhouette",
         producer_hint="notebooks/003_user_clustering.ipynb",
     ),
-    # --- #5 Длительность сессии (3) ---
+    # --- Пункт 1 ТЗ: Длительность сессии (3) ---
     ArtifactSpec(
         key="duration_demo",
-        task_id="#5",
+        stage="1. Длительность сессии",
         task_title="Примеры прогноза длительности сессии",
         rel_path="data/artifacts/session_duration/demo_examples.csv",
         fmt="csv",
@@ -256,7 +256,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="duration_test",
-        task_id="#5",
+        stage="1. Длительность сессии",
         task_title="Прогнозы длительности сессии (Test)",
         rel_path="data/artifacts/session_duration/test_predictions.parquet",
         fmt="parquet",
@@ -279,7 +279,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="duration_metrics",
-        task_id="#5",
+        stage="1. Длительность сессии",
         task_title="Метрики прогноза длительности",
         rel_path="reports/session_duration_metrics.json",
         fmt="json",
@@ -297,10 +297,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         producer_hint="notebooks/004_duration_sec.ipynb",
         nested_json_keys=True,
     ),
-    # --- #6 Следующая базовая станция (3) ---
+    # --- Пункт 1 ТЗ: Следующая базовая станция (3) ---
     ArtifactSpec(
         key="next_station_sample",
-        task_id="#6",
+        stage="1. Следующая станция",
         task_title="Выборка прогнозов следующей БС",
         rel_path="data/artifacts/next_station/predictions_sample.parquet",
         fmt="parquet",
@@ -325,7 +325,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="next_station_test",
-        task_id="#6",
+        stage="1. Следующая станция",
         task_title="Полные прогнозы следующей БС (Test)",
         rel_path="data/artifacts/next_station/test_predictions.parquet",
         fmt="parquet",
@@ -350,7 +350,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="next_station_metrics",
-        task_id="#6",
+        stage="1. Следующая станция",
         task_title="Метрики прогноза следующей БС",
         rel_path="reports/next_station_metrics.json",
         fmt="json",
@@ -390,10 +390,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         unit_label="Hit Rate @1/@3/@5",
         producer_hint="notebooks/005_next_station.ipynb",
     ),
-    # --- #7 Загруженность базовых станций (3) ---
+    # --- Пункт 2 ТЗ: Загруженность вышки (3) ---
     ArtifactSpec(
         key="tower_load_test",
-        task_id="#7",
+        stage="2. Загруженность вышки",
         task_title="Почасовой прогноз загруженности БС (Test)",
         rel_path="data/artifacts/tower_load/test_predictions.parquet",
         fmt="parquet",
@@ -413,7 +413,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="tower_load_demo",
-        task_id="#7",
+        stage="2. Загруженность вышки",
         task_title="Примеры прогноза загруженности БС",
         rel_path="data/artifacts/tower_load/demo_examples.csv",
         fmt="csv",
@@ -432,7 +432,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="tower_load_metrics",
-        task_id="#7",
+        stage="2. Загруженность вышки",
         task_title="Метрики загруженности БС",
         rel_path="reports/tower_load_metrics.json",
         fmt="json",
@@ -454,10 +454,10 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
         producer_hint="notebooks/006_tower_load.ipynb",
         nested_json_keys=True,
     ),
-    # --- #9 Аномалии и коллективный слой (6) ---
+    # --- Пункт 4 ТЗ: Аномалии передвижений (6) ---
     ArtifactSpec(
         key="anomalies_audit",
-        task_id="#9",
+        stage="4. Аномалии передвижений",
         task_title="Аудит справочника БС (охват и быстрые пары)",
         rel_path="data/artifacts/anomalies/station_audit.parquet",
         fmt="parquet",
@@ -473,7 +473,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_user_test",
-        task_id="#9",
+        stage="4. Аномалии передвижений",
         task_title="Сигналы аномалий передвижений (Test)",
         rel_path="data/artifacts/anomalies/test_user_incidents.parquet",
         fmt="parquet",
@@ -502,8 +502,8 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_collective_val",
-        task_id="#9",
-        task_title="Коллективный часовой слой (Validation, включая blackout)",
+        stage="4. Аномалии передвижений",
+        task_title="Коллективный часовой слой (Validation, включая сбой сбора)",
         rel_path="data/artifacts/anomalies/val_collective_hourly.parquet",
         fmt="parquet",
         required_fields=(
@@ -521,7 +521,7 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_collective_test",
-        task_id="#9",
+        stage="4. Аномалии передвижений",
         task_title="Коллективный часовой слой (Test)",
         rel_path="data/artifacts/anomalies/test_collective_hourly.parquet",
         fmt="parquet",
@@ -539,8 +539,8 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_outages_test",
-        task_id="#9",
-        task_title="Локальные провалы трафика БС (Test)",
+        stage="4. Аномалии передвижений",
+        task_title="Локальные провалы стартов на базовых станциях (Test)",
         rel_path="data/artifacts/anomalies/test_local_outages.parquet",
         fmt="parquet",
         required_fields=(
@@ -559,8 +559,8 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="anomalies_metrics",
-        task_id="#9",
-        task_title="Метрики поиска аномалий и стресс-тестов",
+        stage="4. Аномалии передвижений",
+        task_title="Метрики поиска аномалий и проверочных сценариев",
         rel_path="reports/anomalies_metrics.json",
         fmt="json",
         required_fields=(
@@ -578,20 +578,21 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
             "synthetic/s1_high_12p_nn_spill100_drop100_recall",
             "synthetic/s2_foreign_route_2h_spatial_route_recall",
             "synthetic/s3_night_shift_uncond_temporal_context_recall",
+            "synthetic/s3_night_n0_ref400p_temporal_recall",
             "synthetic/s4_pingpong_ab_oscillation_recall",
             "synthetic/s5_weekend_k3_max_5ch_fpr",
             "synthetic/s6a_kinematic_jump_kinematic_recall",
             "synthetic/s6b_active_overlap_overlap_recall",
         ),
-        period_label="Val (Oct) / Test (Nov) / Синтетика S1–S6b",
-        unit_label="инциденты / recall / FPR",
+        period_label="Val (Oct) / Test (Nov) / Искусственные сценарии",
+        unit_label="инциденты / полнота / доля ложных срабатываний",
         producer_hint="notebooks/007_anomalies.ipynb",
     ),
-    # --- #10 Тишина БС и Early Warning (3) ---
+    # --- Пункт 5 ТЗ: Простои вышек и раннее предупреждение (3) ---
     ArtifactSpec(
         key="downtime_ew_test",
-        task_id="#10",
-        task_title="Сигналы раннего оповещения о тишине БС (Test)",
+        stage="5. Простои и раннее предупреждение",
+        task_title="Сигналы раннего предупреждения о тишине БС (Test)",
         rel_path="data/artifacts/downtime/test_early_warning_signals.parquet",
         fmt="parquet",
         required_fields=(
@@ -632,8 +633,8 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
     ),
     ArtifactSpec(
         key="downtime_pred_test",
-        task_id="#10",
-        task_title="Дискретные прогнозы остатка тишины БС (Test)",
+        stage="5. Простои и раннее предупреждение",
+        task_title="Пошаговые прогнозы остатка тишины БС (Test)",
         rel_path="data/artifacts/downtime/test_model_predictions.parquet",
         fmt="parquet",
         required_fields=(
@@ -649,20 +650,18 @@ ARTIFACT_SPECS: tuple[ArtifactSpec, ...] = (
             "remaining_duration_min",
             "regression_target_known",
         ),
-        period_label="Test: 2014-11-01 .. 2014-11-30 21:00 (тики 15..1440+ мин)",
+        period_label="Test: 2014-11-01 .. 2014-11-30 21:00 (шаги 15..1440+ мин)",
         unit_label="минуты",
         producer_hint=(
             "notebooks/008_downtime_prediction.ipynb → "
             "python scripts/run_downtime_test.py "
-            "(если на диске старый несовместимый файл, предварительно "
-            "перенесите/удалите "
-            "его, так как скрипт не перезаписывает отличающиеся таблицы)"
+            "(при устаревшей схеме предварительно удалите старый файл)"
         ),
     ),
     ArtifactSpec(
         key="downtime_metrics",
-        task_id="#10",
-        task_title="Метрики прогноза тишины и Early Warning",
+        stage="5. Простои и раннее предупреждение",
+        task_title="Метрики прогноза тишины и раннего предупреждения",
         rel_path="reports/downtime_metrics.json",
         fmt="json",
         required_fields=(
@@ -729,22 +728,19 @@ def load_demo_config(root: Path) -> DemoConfig:
     return DemoConfig(
         figures_dir=Path(str(raw.get("figures_dir", "reports/figures/demo"))),
         seed=int(raw.get("seed", 42)),
-        tower_load_hero_station_id=int(raw.get("tower_load_hero_station_id", 909)),
+        tower_load_hero_station_id=int(raw.get("tower_load_hero_station_id", 520)),
         tower_load_window_start=datetime.fromisoformat(
-            str(raw.get("tower_load_window_start", "2014-11-22T00:00:00"))
+            str(raw.get("tower_load_window_start", "2014-11-17T00:00:00"))
         ),
         tower_load_window_end=datetime.fromisoformat(
-            str(raw.get("tower_load_window_end", "2014-11-29T00:00:00"))
+            str(raw.get("tower_load_window_end", "2014-11-24T00:00:00"))
         ),
-        coherent_agreement_station_id=int(
-            raw.get("coherent_agreement_station_id", 909)
+        downtime_contrast_station_id=int(raw.get("downtime_contrast_station_id", 2743)),
+        downtime_contrast_window_start=datetime.fromisoformat(
+            str(raw.get("downtime_contrast_window_start", "2014-11-25T17:00:00"))
         ),
-        coherent_agreement_date=str(raw.get("coherent_agreement_date", "2014-11-25")),
-        coherent_counterexample_station_id=int(
-            raw.get("coherent_counterexample_station_id", 2743)
-        ),
-        coherent_counterexample_date=str(
-            raw.get("coherent_counterexample_date", "2014-11-25")
+        downtime_contrast_window_end=datetime.fromisoformat(
+            str(raw.get("downtime_contrast_window_end", "2014-11-26T09:00:00"))
         ),
         downtime_preferred_stations=pref,
         downtime_preferred_episode_id=str(
@@ -922,13 +918,12 @@ def _check_single_artifact(root: Path, spec: ArtifactSpec) -> ArtifactStatus:
 def inspect_artifacts(
     root: Path, *, check_report_row_counts: bool = True
 ) -> dict[str, ArtifactStatus]:
-    """Проверяет все 25 входов и сверяет размеры таблиц #5/#7 с JSON-отчётами."""
+    """Проверяет все 25 входных файлов и сверяет размеры таблиц с отчётами."""
     statuses: dict[str, ArtifactStatus] = {
         spec.key: _check_single_artifact(root, spec) for spec in ARTIFACT_SPECS
     }
 
     if check_report_row_counts:
-        # Сверка #5 duration_test с duration_metrics["test_size"]
         if statuses["duration_test"].is_ok and statuses["duration_metrics"].is_ok:
             dm = load_json_report(root, "duration_metrics")
             expected = int(dm["test_size"])
@@ -946,7 +941,6 @@ def inspect_artifacts(
                     ),
                 )
 
-        # Сверка #7 tower_load_test с tower_load_metrics["test_size"]
         if statuses["tower_load_test"].is_ok and statuses["tower_load_metrics"].is_ok:
             tm = load_json_report(root, "tower_load_metrics")
             expected = int(tm["test_size"])
@@ -968,13 +962,13 @@ def inspect_artifacts(
 
 
 def artifact_status_table(statuses: dict[str, ArtifactStatus]) -> pl.DataFrame:
-    """Преобразует словарь статусов в компактную таблицу для ноутбука и Streamlit."""
+    """Преобразует словарь статусов в сводную диагностическую таблицу."""
     rows: list[dict[str, Any]] = []
     for st in statuses.values():
         rows.append(
             {
                 "key": st.spec.key,
-                "task": st.spec.task_id,
+                "stage": st.spec.stage,
                 "title": st.spec.task_title,
                 "path": st.spec.rel_path,
                 "optional": st.spec.optional,
@@ -990,8 +984,20 @@ def artifact_status_table(statuses: dict[str, ArtifactStatus]) -> pl.DataFrame:
 def missing_task_instructions(
     statuses: dict[str, ArtifactStatus], required_keys: tuple[str, ...]
 ) -> list[str]:
-    """Возвращает список человекочитаемых инструкций для всех не-OK входов сцены."""
+    """Возвращает список понятных инструкций для отсутствующих или устаревших таблиц."""
     return [statuses[k].message for k in required_keys if not statuses[k].is_ok]
+
+
+def format_duration_human(seconds: float) -> str:
+    """Форматирует секунды в читаемый вид ('45 с', '12 мин 30 с', '1 ч 40 мин')."""
+    total = max(0, round(seconds))
+    if total < 60:
+        return f"{total} с"
+    minutes, sec = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} мин {sec:02d} с" if sec else f"{minutes} мин"
+    hours, rem_min = divmod(minutes, 60)
+    return f"{hours} ч {rem_min:02d} мин"
 
 
 def _parse_timestamp_col(df: pl.DataFrame, col: str) -> pl.DataFrame:
@@ -1018,7 +1024,7 @@ def read_demo_csv(path: Path, timestamp_col: str) -> pl.DataFrame:
 def compute_blind_zone_counters(
     root: Path, statuses: dict[str, ArtifactStatus]
 ) -> dict[str, Any]:
-    """Считает честные раздельные счётчики слепой зоны `station_id == -1`."""
+    """Считает показатели масштаба журнала и доли записей без известной станции."""
     out: dict[str, Any] = {
         "six_months_total": None,
         "six_months_neg1": None,
@@ -1087,13 +1093,14 @@ def compute_blind_zone_counters(
 def prepare_station_map_frame(
     root: Path, statuses: dict[str, ArtifactStatus]
 ) -> pl.DataFrame:
-    """Готовит 1-к-1 таблицу БС для карты строго с геометрией из `stations.parquet`.
+    """Готовит таблицу базовых станций для карты строго с геометрией `stations.parquet`.
 
-    - `station_id < 0` (в т.ч. `-1`) получает `is_plottable = False` и никогда не
-      попадает на карту.
-    - Координаты `latitude`/`longitude` из `tower_dominant_clusters` и `station_audit`
-      явно отбрасываются, чтобы исключить подмену измеренных координат оценочными.
-    - Оверлеи `#7`, `#9`, `#10` предварительно агрегируются до 1 строки на `station_id`.
+    - Неизвестная вышка (`station_id < 0`) получает `is_plottable = False` и не
+      отображается на карте.
+    - Координаты из производных витрин явно игнорируются, чтобы не смешивать
+      исходные координаты с восстановленными оценками.
+    - Сводные признаки по нагрузке, провалам и сигналам тишины агрегируются
+      строго до одной строки на станцию.
     """
     if not statuses["stations"].is_ok:
         raise FileNotFoundError(statuses["stations"].message)
@@ -1130,10 +1137,10 @@ def prepare_station_map_frame(
         .otherwise(pl.lit("unknown_station"))
         .alias("coord_class"),
         pl.when(has_valid_coord)
-        .then(pl.lit("Исходные координаты в bbox Шанхая"))
+        .then(pl.lit("Исходные координаты (Шанхай)"))
         .when(has_imputed)
-        .then(pl.lit("Восстановленная оценка (imputed_lat/lon, не измерение)"))
-        .otherwise(pl.lit("Неизвестная станция (не наносится на карту)"))
+        .then(pl.lit("Восстановленные координаты (оценка по переходам)"))
+        .otherwise(pl.lit("Неизвестная вышка (не наносится на карту)"))
         .alias("coord_label"),
         pl.when(has_valid_coord)
         .then(pl.col("raw_lat"))
@@ -1156,7 +1163,6 @@ def prepare_station_map_frame(
 
     n_expected = base.height
 
-    # #8 Доминирующий сегмент Train (отбрасываем latitude/longitude!)
     if statuses["clustering_towers"].is_ok:
         ct = pl.read_parquet(
             root / ARTIFACT_BY_KEY["clustering_towers"].rel_path,
@@ -1172,12 +1178,11 @@ def prepare_station_map_frame(
     else:
         base = base.with_columns(
             pl.lit(None, dtype=pl.Int32).alias("dominant_cluster_id"),
-            pl.lit("Нет витрины #8").alias("dominant_segment_name"),
+            pl.lit("Сегмент не рассчитан").alias("dominant_segment_name"),
             pl.lit(None, dtype=pl.Float64).alias("dominant_share"),
             pl.lit(0, dtype=pl.UInt32).alias("total_clustered_sessions"),
         )
 
-    # #9 Аудит справочника (отбрасываем latitude/longitude!)
     if statuses["anomalies_audit"].is_ok:
         aud = pl.read_parquet(
             root / ARTIFACT_BY_KEY["anomalies_audit"].rel_path,
@@ -1190,7 +1195,6 @@ def prepare_station_map_frame(
             pl.lit("not_audited").alias("audit_class"),
         )
 
-    # #9 Локальные провалы Test (1-к-1 агрегация!)
     if statuses["anomalies_outages_test"].is_ok:
         out_agg = (
             pl.read_parquet(root / ARTIFACT_BY_KEY["anomalies_outages_test"].rel_path)
@@ -1214,7 +1218,6 @@ def prepare_station_map_frame(
             pl.lit(False).alias("has_nov_spillover"),
         )
 
-    # #10 Сигналы Early Warning Test (1-к-1 агрегация по новым ноябрьским эпизодам!)
     if statuses["downtime_ew_test"].is_ok:
         ew_agg = (
             pl.scan_parquet(root / ARTIFACT_BY_KEY["downtime_ew_test"].rel_path)
@@ -1250,7 +1253,6 @@ def prepare_station_map_frame(
             pl.lit(0, dtype=pl.Int32).alias("nov_strict_watches"),
         )
 
-    # #7 Покрытие прогнозом нагрузки (1-к-1!)
     if statuses["tower_load_test"].is_ok:
         tl_st = (
             pl.scan_parquet(root / ARTIFACT_BY_KEY["tower_load_test"].rel_path)
@@ -1273,11 +1275,7 @@ def prepare_station_map_frame(
 
 
 def select_duration_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
-    """Отбирает 6 честных показательных примеров #5 из Test (с реальным baseline_pred).
-
-    Категории: короткая (>0 с, не срез), обычная, длинная (без 3ч пика),
-    технический пик ~3 ч (is_max_duration), нулевая/срез биллинга и `station_id == -1`.
-    """
+    """Отбирает 6 показательных примеров длительности сессии из ноября."""
     path = root / ARTIFACT_BY_KEY["duration_test"].rel_path
     lf = pl.scan_parquet(path)
     no_flags = (
@@ -1288,38 +1286,36 @@ def select_duration_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
 
     buckets: list[tuple[str, pl.Expr]] = [
         (
-            "Короткая (>0 с, чистая)",
+            "Короткая сессия (15–60 с)",
             no_flags
             & (pl.col("station_id") >= 0)
             & (pl.col("duration_sec") >= 15)
             & (pl.col("duration_sec") <= 60),
         ),
         (
-            "Типичная (~10–25 мин)",
+            "Обычная сессия (10–25 мин)",
             no_flags
             & (pl.col("station_id") >= 0)
             & (pl.col("duration_sec") >= 600)
             & (pl.col("duration_sec") <= 1500),
         ),
         (
-            "Длинная (1–2.5 ч, без пика)",
+            "Длинная сессия (1–2,5 ч)",
             no_flags
             & (pl.col("station_id") >= 0)
             & (pl.col("duration_sec") >= 3600)
             & (pl.col("duration_sec") <= 9000),
         ),
         (
-            "Тех. пик ~3 ч (артефакт)",
+            "Потолок 3 ч (ограничение лога)",
             pl.col("is_max_duration") & (pl.col("station_id") >= 0),
         ),
         (
-            "Срез биллинга 07/23 или 0 с",
-            (pl.col("duration_sec") == 0)
-            | pl.col("is_cut_0659")
-            | pl.col("is_cut_2259"),
+            "Срез биллинга 07:00 / 23:00",
+            pl.col("is_cut_0659") | pl.col("is_cut_2259"),
         ),
         (
-            "Неизвестная БС (id = -1)",
+            "Неизвестная вышка (id = -1)",
             (pl.col("station_id") == -1) & (pl.col("duration_sec") > 0),
         ),
     ]
@@ -1333,18 +1329,19 @@ def select_duration_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
         picked.append(row.with_columns(pl.lit(label).alias("case_label")))
 
     if not picked:
-        return pl.DataFrame()
+        fallback = lf.head(5).collect()
+        return fallback.with_columns(pl.lit("Пример из выборки").alias("case_label"))
     return pl.concat(picked, how="vertical")
 
 
 def select_next_station_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
-    """Отбирает честную стратифицированную подборку #6 (включая реальный Top-5 miss)."""
+    """Отбирает показательные примеры прогноза следующей станции из ноября."""
     path = root / ARTIFACT_BY_KEY["next_station_test"].rel_path
     lf = pl.scan_parquet(path)
 
     buckets: list[tuple[str, pl.Expr]] = [
         (
-            "Смена БС: CatBoost @1 > Markov",
+            "Смена вышки: точное попадание (Top-1)",
             pl.col("is_moved")
             & (pl.col("history_status") == "warm_user")
             & pl.col("hit_at_1")
@@ -1354,24 +1351,24 @@ def select_next_station_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
             ),
         ),
         (
-            "Смена БС: попадание в Top-3",
+            "Смена вышки: попадание в Top-3",
             pl.col("is_moved")
             & (pl.col("history_status") == "warm_user")
             & (~pl.col("hit_at_1"))
             & pl.col("hit_at_3"),
         ),
         (
-            "Холодный в #6 (нет пары Train)",
+            "Новый абонент (без истории переходов)",
             pl.col("is_moved") & (pl.col("history_status") == "unseen_user"),
         ),
         (
-            "Честный промах (Top-5 miss)",
+            "Промах мимо пятёрки кандидатов",
             pl.col("is_moved")
             & (pl.col("history_status") == "warm_user")
             & (~pl.col("hit_at_5")),
         ),
         (
-            "Повтор текущей БС (Stay)",
+            "Повтор текущей вышки",
             (~pl.col("is_moved")) & pl.col("hit_at_1"),
         ),
     ]
@@ -1383,7 +1380,10 @@ def select_next_station_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
             continue
         row = cand.sample(n=1, seed=seed + idx) if cand.height > 1 else cand
         picked.append(row.with_columns(pl.lit(label).alias("case_label")))
-    return pl.concat(picked, how="vertical") if picked else pl.DataFrame()
+    if not picked:
+        fallback = lf.head(5).collect()
+        return fallback.with_columns(pl.lit("Пример перехода").alias("case_label"))
+    return pl.concat(picked, how="vertical")
 
 
 def load_tower_load_window(
@@ -1392,7 +1392,7 @@ def load_tower_load_window(
     start: datetime,
     end: datetime,
 ) -> tuple[pl.DataFrame, dict[str, float]]:
-    """Загружает часовой ряд БС (включая 0-часы `is_observed==False`) и её MAE."""
+    """Загружает часовой ряд загруженности БС (включая нулевые часы) и её MAE."""
     path = root / ARTIFACT_BY_KEY["tower_load_test"].rel_path
     full_st = (
         pl.scan_parquet(path)
@@ -1404,6 +1404,8 @@ def load_tower_load_window(
         return full_st, {
             "station_mae_model": math.nan,
             "station_mae_baseline": math.nan,
+            "station_zero_share": math.nan,
+            "station_hours": 0.0,
         }
 
     st_mae_model = float(
@@ -1426,11 +1428,11 @@ def load_tower_load_window(
 
 
 def load_anomaly_user_incidents(root: Path) -> pl.DataFrame:
-    """Читает сигналы #9, безопасно добавляя опциональный `segment_name`."""
+    """Читает сигналы аномалий передвижений, безопасно дополняя `segment_name`."""
     df = pl.read_parquet(root / ARTIFACT_BY_KEY["anomalies_user_test"].rel_path)
     if "segment_name" not in df.columns:
         df = df.with_columns(
-            pl.lit("Сегмент не обогащён (запустите 003)").alias("segment_name")
+            pl.lit("Сегмент не обогащён (выполните ноутбук 003)").alias("segment_name")
         )
     else:
         df = df.with_columns(pl.col("segment_name").fill_null("Сегмент не определён"))
@@ -1442,7 +1444,7 @@ def select_hero_downtime_episode(
     cfg: DemoConfig,
     valid_station_ids: set[int] | None = None,
 ) -> dict[str, Any] | None:
-    """Выбирает эпизод #10, проходящий все строгие предикаты Spec v3."""
+    """Выбирает показательный ноябрьский эпизод затяжной тишины с ранним сигналом."""
     lf = pl.scan_parquet(root / ARTIFACT_BY_KEY["downtime_ew_test"].rel_path)
     strict = lf.filter(
         (~pl.col("is_carried_over").fill_null(True))
@@ -1456,14 +1458,12 @@ def select_hero_downtime_episode(
     if valid_station_ids is not None:
         strict = strict.filter(pl.col("station_id").is_in(list(valid_station_ids)))
 
-    # 1. Явный предпочтительный эпизод из params.yaml (если проходит строгий фильтр)
     pref_ep = strict.filter(
         pl.col("episode_id") == cfg.downtime_preferred_episode_id
     ).collect()
     if pref_ep.height > 0:
         return pref_ep.row(0, named=True)
 
-    # 2. Предпочтительные станции с гипотезой локальной тишины при активных соседях
     pref_st = (
         strict.filter(
             pl.col("station_id").is_in(list(cfg.downtime_preferred_stations))
@@ -1479,7 +1479,6 @@ def select_hero_downtime_episode(
     if pref_st.height > 0:
         return pref_st.row(0, named=True)
 
-    # 3. Любой валидный строго превентивный эпизод
     fallback = (
         strict.filter(
             pl.col("context_hypothesis") == "local_silence_neighbors_active_hypothesis"
@@ -1495,7 +1494,7 @@ def select_hero_downtime_episode(
 
 
 def load_downtime_episode_trajectory(root: Path, episode_id: str) -> pl.DataFrame:
-    """Возвращает дискретные тики эпизода с `expected_total` и `reactive_alert`."""
+    """Возвращает пошаговую траекторию прогноза длительности тишины для эпизода."""
     df = (
         pl.scan_parquet(root / ARTIFACT_BY_KEY["downtime_pred_test"].rel_path)
         .filter(pl.col("episode_id") == episode_id)
@@ -1516,23 +1515,22 @@ def load_downtime_episode_trajectory(root: Path, episode_id: str) -> pl.DataFram
 
 
 def format_downtime_ground_truth_label(is_anomalous_prolonged: bool | None) -> str:
-    """Никогда не помечает правоцензурированный `None` как 'Норма'."""
+    """Форматирует итоговый статус паузы, не путая обрезанный край окна с нормой."""
     if is_anomalous_prolonged is True:
-        return "Затянувшаяся тишина (> KM P90 и ≥ 120 мин)"
+        return "Затянувшаяся тишина (превышен порог P90 и ≥ 120 мин)"
     if is_anomalous_prolonged is False:
-        return "Обычная пауза (в пределах KM P90)"
-    return "Цензурирован справа (итог неизвестен, нижняя граница)"
+        return "Обычная пауза (в пределах порога P90)"
+    return "Окно наблюдения завершилось раньше конца паузы (цензурировано справа)"
 
 
-def load_coherent_station_summary(
+def load_station_contrast_window(
     root: Path,
     statuses: dict[str, ArtifactStatus],
     station_id: int,
-    day_iso: str,
+    start: datetime,
+    end: datetime,
 ) -> dict[str, pl.DataFrame]:
-    """Собирает дневной срез станции по #7, #9 и #10 для проверки когерентности."""
-    day_start = datetime.fromisoformat(f"{day_iso}T00:00:00")
-    day_end = datetime.fromisoformat(f"{day_iso}T23:59:59")
+    """Загружает часовую нагрузку, окна дефицита стартов и эпизоды тишины станции."""
     result: dict[str, pl.DataFrame] = {}
 
     if statuses["tower_load_test"].is_ok:
@@ -1540,8 +1538,8 @@ def load_coherent_station_summary(
             pl.scan_parquet(root / ARTIFACT_BY_KEY["tower_load_test"].rel_path)
             .filter(
                 (pl.col("station_id") == station_id)
-                & (pl.col("hour_start") >= day_start)
-                & (pl.col("hour_start") <= day_end)
+                & (pl.col("hour_start") >= start)
+                & (pl.col("hour_start") < end)
             )
             .sort("hour_start")
             .collect()
@@ -1551,8 +1549,8 @@ def load_coherent_station_summary(
             pl.read_parquet(root / ARTIFACT_BY_KEY["anomalies_outages_test"].rel_path)
             .filter(
                 (pl.col("station_id") == station_id)
-                & (pl.col("hr_bin") >= day_start)
-                & (pl.col("hr_bin") <= day_end)
+                & (pl.col("hr_bin") >= start)
+                & (pl.col("hr_bin") < end)
             )
             .sort("hr_bin")
         )
@@ -1561,131 +1559,10 @@ def load_coherent_station_summary(
             pl.scan_parquet(root / ARTIFACT_BY_KEY["downtime_ew_test"].rel_path)
             .filter(
                 (pl.col("station_id") == station_id)
-                & (pl.col("silence_start") <= day_end)
-                & (pl.col("ep_observed_end") >= day_start)
+                & (pl.col("silence_start") < end)
+                & (pl.col("ep_observed_end") >= start)
             )
             .sort("silence_start")
             .collect()
         )
     return result
-
-
-def build_population_bridge() -> pl.DataFrame:
-    """Таблица согласования популяций и определений #4–#10 (демо и защита)."""
-    return pl.DataFrame(
-        [
-            {
-                "Измерение": "Абоненты",
-                "Значения и причина различий": (
-                    "9 739 (6 мес.) → 9 481 (Train, #8: 7 337 high_confidence / "
-                    "1 949 low_sample_provisional / 195 unlocated; кластеры на 21 "
-                    "699 user-months) "
-                    "→ 8 742 (#6 Train с валидной парой) → 7 133 (нояб. Test 717 ч) "
-                    "→ 7 129 (#5 без 4 агрегаторов) → 5 722 (#6 Test)"
-                ),
-            },
-            {
-                "Измерение": "Базовые станции",
-                "Значения и причина различий": (
-                    "3 042 известных БС = 3 009 в bbox Шанхая (из них 114 со "
-                    "смещением охвата "
-                    "и 33 коридор/overshoot в аудите #9) + 33 вне Шанхая с оценками "
-                    "imputed_lat/lon "
-                    "(используются в #8, исключены из расстояний в #6/#9/#10). "
-                    "#7 покрывает 2 707 БС (≥24 ч Train: 2 678 валидных + 29 вне "
-                    "bbox); "
-                    "#10 группа «Активные» = 763 БС (верхний квартиль июня)."
-                ),
-            },
-            {
-                "Измерение": "Ноябрь Test (717 ч до 21:00)",
-                "Значения и причина различий": (
-                    "1 102 259 сессий (-1: 146 246 = 13.27%; полный ноябрь 720 ч: "
-                    "13.26%) "
-                    "→ #5: 1 098 279 (-1: 13.18%) → #6: 895 265 пар из 1 088 715 "
-                    "батчей (-17.77%, "
-                    "310 070 Moved) → #7: 1 940 919 ст.-ч (68.38% нулей) → #9: 717 ч "
-                    "/ 821 юзер-сигн. / "
-                    "128 ст.-ч провалов (32 БС) → #10: 794 019 тиков / 217 611 новых "
-                    "эпизодов (216 254 с меткой)."
-                ),
-            },
-            {
-                "Измерение": "Активность, ночь и соседи",
-                "Значения и причина различий": (
-                    "#7: уник. абоненты с пересекающей час сессией (duration > 0); "
-                    "#9: старты за 2-ч окно [H-1h, H+1h) (доступно в H+1h) и "
-                    "избыточные старты у эмпир. соседей; "
-                    "#10: 15-мин полная тишина (≥120 мин) и доля активных среди 5 "
-                    "ближайших валидных БС к июньской норме. "
-                    "Ночь: #8 [00–06), #9 [00–05), #10 [22–06)."
-                ),
-            },
-        ]
-    )
-
-
-def build_feature_availability_table() -> pl.DataFrame:
-    """Компактная таблица «момент t → цель → ограничения» для защиты (#13)."""
-    return pl.DataFrame(
-        [
-            {
-                "Задача": "#8 Сегменты (003)",
-                "Момент прогноза t": "Конец Train (01.10.2014)",
-                "Цель": "5 поведенческих кластеров (PCA+K-Means)",
-                "Ключевое ограничение": (
-                    "Использует imputed_lat/lon для 33 БС; доли профилей — по 21 699 "
-                    "user-months."
-                ),
-            },
-            {
-                "Задача": "#5 Длительность (004)",
-                "Момент прогноза t": "Старт сессии start_time",
-                "Цель": "duration_sec (p50 и p90, с)",
-                "Ключевое ограничение": (
-                    "merge_asof по end_time <= start_time допускает самосовпадение "
-                    "для нулевых сессий; "
-                    "1 063 сессии Test завершаются после 21:00; тех. пик ~3 ч (10 "
-                    "795–10 805 с)."
-                ),
-            },
-            {
-                "Задача": "#6 След. БС (005)",
-                "Момент прогноза t": "Старт текущей сессии start_time",
-                "Цель": "Top-1/3/5 следующей БС (next_start_time < 21:00)",
-                "Ключевое ограничение": (
-                    "Исключено 17.77% батчей (-1 / конец цепи); без kNN-графа новые "
-                    "переходы ограничены личным профилем."
-                ),
-            },
-            {
-                "Задача": "#7 Загрузка БС (006)",
-                "Момент прогноза t": "Конец часа H-1 (лаги lag_1/24/168)",
-                "Цель": "unique_users в часе H (2 707 БС)",
-                "Ключевое ограничение": (
-                    "Косвенный прокси активности (не ёмкость соты); 68.38% Test — "
-                    "реконструированные нули."
-                ),
-            },
-            {
-                "Задача": "#9 Аномалии (007)",
-                "Момент прогноза t": "Онлайн-реплей событий / закрытие часа H+1",
-                "Цель": "Сигналы 5 каналов и 3 коллективных режима",
-                "Ключевое ограничение": (
-                    "Нет журнала подтверждённых аварий — только сигналы детектора и "
-                    "конкурирующие гипотезы; "
-                    "S1 низконагруженные БС (λ<8) за границей наблюдаемости."
-                ),
-            },
-            {
-                "Задача": "#10 Тишина БС (008/008b)",
-                "Момент прогноза t": "Дискретные тики возраста 15,30,60,120,240... мин",
-                "Цель": "Остаток тишины (мин) и watch/alert до KM P90",
-                "Ключевое ограничение": (
-                    "Эталон — локальный KM P90 (≥120 мин), не журнал отказов; "
-                    "~1 178 эпизодов с первым сигналом/день; 1 357 эпизодов Test "
-                    "цензурированы справа."
-                ),
-            },
-        ]
-    )

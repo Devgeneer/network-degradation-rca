@@ -64,19 +64,13 @@ python -m telecom_ml.etl
 - [`notebooks/006_tower_load.ipynb`](notebooks/006_tower_load.ipynb) — почасовой прогноз загруженности базовых станций (`CatBoostRegressor` на каузальных лагах `lag_1 / lag_24 / lag_168` и скользящих статистиках с фильтрацией сбоя `[11 окт. 23:00, 12 окт. 23:00)` и правого цензурирования ноября; `2 707` БС, `Test MAE = 0.3098`, отн. MAE к seasonal naive `0.679`, `+32.1%`); метрики сохранены в [`reports/tower_load_metrics.json`](reports/tower_load_metrics.json).
 - [`notebooks/007_anomalies.ipynb`](notebooks/007_anomalies.ipynb) — каузальный многоканальный поиск аномалий в передвижениях абонентов и 3-классовый коллективный детектор уровня сети (`станция × час`): аудит слепых зон и справочника БС, раздельная калибровка порогов на обычном сентябре (`2.0` инцидента / `1 000 user-days`), проверка на октябре (`Validation`), сквозные синтетические стресс-тесты `S1–S6b` и однократная замороженная оценка на ноябре (`Test`, до `2014-11-30 21:00`); метрики сохранены в [`reports/anomalies_metrics.json`](reports/anomalies_metrics.json), иллюстрации — в [`reports/figures/anomalies/`](reports/figures/anomalies/).
 - [`notebooks/008_downtime_prediction.ipynb`](notebooks/008_downtime_prediction.ipynb) и [`notebooks/008b_downtime_early_warning.ipynb`](notebooks/008b_downtime_early_warning.ipynb) — детекция эпизодов тишины БС (пороги Каплана–Мейера `P90/P95` на июньском warm-up), прогноз оставшейся длительности тишины (`CatBoost v1`), раннее оповещение (`Early Warning`: превентивный `watch` + подтверждённый `alert`), каузальный контекст 5 ближайших соседних БС и замороженная оценка на ноябре (`Test`); метрики — [`reports/downtime_metrics.json`](reports/downtime_metrics.json), иллюстрации — [`reports/figures/downtime/`](reports/figures/downtime/).
-- [`notebooks/009_demo_showcase.ipynb`](notebooks/009_demo_showcase.ipynb) и [`scripts/demo_app.py`](scripts/demo_app.py) — **витрина сценариев (`#11`)**: единый сквозной сценарий поверх готовых таблиц `#5–#10` без переобучения моделей (логика — [`src/telecom_ml/demo.py`](src/telecom_ml/demo.py), юнит-тесты и `AppTest` — [`tests/test_demo.py`](tests/test_demo.py)); 6 слайд-графиков `16:9` сохранены в [`reports/figures/demo/`](reports/figures/demo/).
+- [`notebooks/009_demo_showcase.ipynb`](notebooks/009_demo_showcase.ipynb) — **наглядная демонстрация решения**: сквозной обзор данных и всех пяти обязательных задач ТЗ на реальных ноябрьских примерах без переобучения моделей (проверка и загрузка готовых таблиц — [`src/telecom_ml/demo.py`](src/telecom_ml/demo.py), юнит-тесты — [`tests/test_demo.py`](tests/test_demo.py)); готовые слайд-иллюстрации `16:9` сохраняются в [`reports/figures/demo/`](reports/figures/demo/).
 
-### Демонстрация решения (`#11`)
+### Демонстрация решения
 
-```bash
-# Вариант 1 — статический воспроизводимый ноутбук (все 6 графиков 16:9 сохраняются в reports/figures/demo/):
-# откройте notebooks/009_demo_showcase.ipynb в .venv и выполните все ячейки с чистого ядра.
+Откройте [`notebooks/009_demo_showcase.ipynb`](notebooks/009_demo_showcase.ipynb) в виртуальном окружении `.venv` (VS Code / Jupyter) и выполните все ячейки с чистого ядра (*Restart & Run All*).
 
-# Вариант 2 — интерактивный веб-дашборд (Plotly + офлайн-режим карты, без переобучения):
-streamlit run scripts/demo_app.py
-```
-
-Витрина проверяет все `25` входных файлов (`data/processed/stations.parquet`, `data/artifacts/{clustering,session_duration,next_station,tower_load,anomalies,downtime}/*` и `reports/*_metrics.json`): если часть таблиц отсутствует или устарела, приложение открывается без падений, не подставляет вымышленные значения и указывает точную команду/ноутбук для пересчёта.
+Ноутбук последовательно проходит по всем пунктам технического задания (данные и карта сети → длительность сессии и следующая БС → почасовая загруженность вышки → сегментация абонентов → аномалии передвижений → простои вышек и раннее предупреждение) и сохраняет 6 готовых иллюстраций `16:9` в `reports/figures/demo/`. Входными данными служат готовые таблицы `data/processed/stations.parquet`, `data/artifacts/{clustering,session_duration,next_station,tower_load,anomalies,downtime}/*` и сводки `reports/*_metrics.json`: при отсутствии или несовпадении схемы любого файла модуль `telecom_ml.demo` не подставляет вымышленные значения и выводит точную команду или ноутбук для расчёта.
 
 ### Сводка результатов по задачам (`#4–#10`)
 

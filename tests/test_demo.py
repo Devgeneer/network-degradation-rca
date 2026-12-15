@@ -1,32 +1,34 @@
-"""Юнит-тесты `telecom_ml.demo` и Streamlit-приложения `scripts/demo_app.py`.
+"""Юнит-тесты модуля `telecom_ml.demo`.
 
-Все тесты работают исключительно на изолированных `tmp_path`-фикстурах и не
-зависят от gitignored файлов в `data/processed/` или `data/artifacts/`.
+Все проверки работают исключительно на изолированных `tmp_path`-фикстурах и не
+зависят от локальных файлов в `data/processed/` или `data/artifacts/`.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 import pytest
-from streamlit.testing.v1 import AppTest
 
 from telecom_ml.demo import (
     ARTIFACT_BY_KEY,
     ARTIFACT_SPECS,
+    ORIGIN_LABELS,
     DataOrigin,
-    build_feature_availability_table,
-    build_population_bridge,
+    artifact_status_table,
     compute_blind_zone_counters,
     format_downtime_ground_truth_label,
+    format_duration_human,
     inspect_artifacts,
     load_anomaly_user_incidents,
     load_demo_config,
     load_downtime_episode_trajectory,
+    load_station_contrast_window,
     load_tower_load_window,
     missing_task_instructions,
     prepare_station_map_frame,
@@ -51,8 +53,9 @@ def _build_full_fixture_repo(root: Path) -> None:
         "  tower_load_hero_station_id: 10\n"
         "  tower_load_window_start: '2014-11-22T00:00:00'\n"
         "  tower_load_window_end: '2014-11-23T00:00:00'\n"
-        "  coherent_agreement_station_id: 10\n"
-        "  coherent_agreement_date: '2014-11-22'\n"
+        "  downtime_contrast_station_id: 10\n"
+        "  downtime_contrast_window_start: '2014-11-22T00:00:00'\n"
+        "  downtime_contrast_window_end: '2014-11-23T00:00:00'\n"
         "  downtime_preferred_stations: [10]\n"
         "  downtime_preferred_episode_id: '10:1'\n",
         encoding="utf-8",
@@ -104,7 +107,7 @@ def _build_full_fixture_repo(root: Path) -> None:
         },
     )
 
-    # #8 Clustering — намеренно подменяем latitude/longitude в tower_dominant_clusters,
+    # Clustering — намеренно подменяем latitude/longitude в tower_dominant_clusters,
     # чтобы проверить, что prepare_station_map_frame их игнорирует!
     c_dir = root / "data/artifacts/clustering"
     c_dir.mkdir(parents=True, exist_ok=True)
@@ -160,7 +163,7 @@ def _build_full_fixture_repo(root: Path) -> None:
         },
     )
 
-    # #5 Session duration (6 rows covering all buckets)
+    # Session duration (6 rows covering all buckets)
     sd_dir = root / "data/artifacts/session_duration"
     sd_dir.mkdir(parents=True, exist_ok=True)
     sd_df = pl.DataFrame(
@@ -196,7 +199,7 @@ def _build_full_fixture_repo(root: Path) -> None:
         },
     )
 
-    # #6 Next station
+    # Next station
     ns_dir = root / "data/artifacts/next_station"
     ns_dir.mkdir(parents=True, exist_ok=True)
     ns_df = pl.DataFrame(
@@ -226,7 +229,7 @@ def _build_full_fixture_repo(root: Path) -> None:
     nm_payload["test_n_moved_station"] = 2
     _write_json(root / ARTIFACT_BY_KEY["next_station_metrics"].rel_path, nm_payload)
 
-    # #7 Tower load
+    # Tower load
     tl_dir = root / "data/artifacts/tower_load"
     tl_dir.mkdir(parents=True, exist_ok=True)
     tl_df = pl.DataFrame(
@@ -262,7 +265,7 @@ def _build_full_fixture_repo(root: Path) -> None:
         },
     )
 
-    # #9 Anomalies (без segment_name для проверки опциональности + 2 строки провала на
+    # Anomalies (без segment_name для проверки опциональности + 2 строки провала на
     # БС 10 для проверки 1-к-1!)
     a_dir = root / "data/artifacts/anomalies"
     a_dir.mkdir(parents=True, exist_ok=True)
@@ -339,7 +342,7 @@ def _build_full_fixture_repo(root: Path) -> None:
     am_payload["test/collective_local_outages_with_spillover"] = 2
     _write_json(root / ARTIFACT_BY_KEY["anomalies_metrics"].rel_path, am_payload)
 
-    # #10 Downtime (2 episodes on station 10: 1 strict hero + 1 right-censored None)
+    # Downtime (2 episodes on station 10: 1 strict hero + 1 right-censored None)
     dt_dir = root / "data/artifacts/downtime"
     dt_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame(
@@ -433,7 +436,7 @@ def test_missing_schema_mismatch_empty_unreadable_and_row_count_mismatch(
     # 2. Full fixture + deliberate corruptions
     _build_full_fixture_repo(tmp_path)
 
-    # Legacy #5 schema (forecast_time / model_pred_sec) -> schema_mismatch
+    # Legacy duration schema (forecast_time / model_pred_sec) -> schema_mismatch
     pl.DataFrame(
         {"forecast_time": [datetime(2014, 11, 1)], "model_pred_sec": [100.0]}
     ).write_parquet(tmp_path / ARTIFACT_BY_KEY["duration_test"].rel_path)
@@ -446,7 +449,7 @@ def test_missing_schema_mismatch_empty_unreadable_and_row_count_mismatch(
     (tmp_path / ARTIFACT_BY_KEY["etl_report"].rel_path).write_text(
         "{not valid json", encoding="utf-8"
     )
-    # Row count mismatch for #7 (metrics says 999, parquet has 4) -> invalid_values
+    # Row count mismatch for tower_load (metrics=999 vs parquet=4) -> invalid_values
     tm_path = tmp_path / ARTIFACT_BY_KEY["tower_load_metrics"].rel_path
     tm = json.loads(tm_path.read_text(encoding="utf-8"))
     tm["test_size"] = 999
@@ -506,6 +509,54 @@ def test_selectors_optional_segment_and_right_censor_label(tmp_path: Path) -> No
     ns = select_next_station_examples(tmp_path, seed=cfg.seed)
     assert ns.height >= 2
 
+    # Пустые стратифицированные корзины возвращают fallback-строку с полной схемой
+    sparse_dir = tmp_path / "sparse"
+    _build_full_fixture_repo(sparse_dir)
+    pl.DataFrame(
+        {
+            "start_time": [datetime(2014, 11, 2, 12, 0)],
+            "user_id": ["u_edge"],
+            "station_id": [10],
+            "duration_sec": [200],
+            "baseline_pred": [500.0],
+            "pred_p50": [210.0],
+            "pred_p90": [600.0],
+            "is_cut_0659": [False],
+            "is_cut_2259": [False],
+            "is_max_duration": [False],
+            "unit": ["seconds"],
+        }
+    ).write_parquet(sparse_dir / ARTIFACT_BY_KEY["duration_test"].rel_path)
+    pl.DataFrame(
+        {
+            "user_id": ["u_edge"],
+            "start_time": [datetime(2014, 11, 2, 12, 0)],
+            "next_start_time": [datetime(2014, 11, 2, 12, 5)],
+            "current_station_id": [10],
+            "next_station_id": [10],
+            "is_moved": [False],
+            "history_status": ["warm_user"],
+            "top_k_predictions": [[20, 10]],
+            "top_k_scores": [[0.6, 0.4]],
+            "baseline_markov_top_k": [[10, 20]],
+            "hit_at_1": [False],
+            "hit_at_3": [True],
+            "hit_at_5": [True],
+        }
+    ).write_parquet(sparse_dir / ARTIFACT_BY_KEY["next_station_test"].rel_path)
+    dur_fb = select_duration_examples(sparse_dir, seed=cfg.seed)
+    ns_fb = select_next_station_examples(sparse_dir, seed=cfg.seed)
+    assert dur_fb.height == 1
+    assert "case_label" in dur_fb.columns
+    assert ns_fb.height == 1
+    assert "case_label" in ns_fb.columns
+
+    empty_win, empty_stat = load_tower_load_window(
+        tmp_path, 999999, datetime(2014, 11, 22, 0, 0), datetime(2014, 11, 23, 0, 0)
+    )
+    assert empty_win.is_empty()
+    assert empty_stat["station_hours"] == 0.0
+
     tl_win, tl_stat = load_tower_load_window(
         tmp_path, 10, datetime(2014, 11, 22, 0, 0), datetime(2014, 11, 23, 0, 0)
     )
@@ -526,80 +577,71 @@ def test_selectors_optional_segment_and_right_censor_label(tmp_path: Path) -> No
     )
     assert traj["is_reactive_alert_tick"].to_list() == [False, False, True]
 
-    assert "Цензурирован" in format_downtime_ground_truth_label(None)
-    assert build_population_bridge().height == 4
-    assert build_feature_availability_table().height == 6
-    assert DataOrigin.HYPOTHESIS.badge.startswith("[Гипотеза")
+    assert "цензурировано" in format_downtime_ground_truth_label(None).lower()
+    assert format_duration_human(45) == "45 с"
+    assert format_duration_human(750) == "12 мин 30 с"
+    assert format_duration_human(6000) == "1 ч 40 мин"
+    assert ORIGIN_LABELS[DataOrigin.FACT] == "Факт (измерено в журнале)"
+
+    st_tbl = artifact_status_table(statuses)
+    assert "stage" in st_tbl.columns
+    assert st_tbl.height == 25
+
+    contrast = load_station_contrast_window(
+        tmp_path,
+        statuses,
+        10,
+        datetime(2014, 11, 22, 0, 0),
+        datetime(2014, 11, 23, 0, 0),
+    )
+    assert contrast["tower_load"].height == 4
+    assert contrast["local_outages"].height == 2
+    assert contrast["downtime_episodes"].height == 1
 
 
-def test_streamlit_app_renders_cleanly_on_full_and_missing_fixtures(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app_path = str(Path(__file__).resolve().parents[1] / "scripts" / "demo_app.py")
+def test_no_issue_hashtags_or_robot_jargon_in_demo_and_notebook() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    demo_src = (repo_root / "src" / "telecom_ml" / "demo.py").read_text(
+        encoding="utf-8"
+    )
+    issue_ref_re = re.compile(r"(?<![0-9A-Fa-f\"'])#\d{1,2}\b")
+    forbidden_phrases = (
+        "[Факт журнала]",
+        "[Гипотеза",
+        "Готовность входов",
+        "мост популяций",
+        "Issue ",
+    )
 
-    # 1. Полный набор фикстур — все 7 экранов без исключений
-    full_dir = tmp_path / "full"
-    _build_full_fixture_repo(full_dir)
-    monkeypatch.setenv("TELECOM_DEMO_ROOT", str(full_dir))
-    at = AppTest.from_file(app_path, default_timeout=20)
-    at.run()
-    assert not at.exception
-    for opt in at.sidebar.radio[0].options:
-        at.sidebar.radio[0].set_value(opt).run()
-        assert not at.exception
-        if opt.startswith("4."):
-            assert at.selectbox[0].value == 10
+    assert issue_ref_re.search(demo_src) is None
+    for phrase in forbidden_phrases:
+        assert phrase not in demo_src
 
-    # 1b. Экран 3 безопасен при пустых стратифицированных корзинах #5/#6
-    pl.DataFrame(
-        {
-            "start_time": [datetime(2014, 11, 2, 12, 0)],
-            "user_id": ["u_edge"],
-            "station_id": [10],
-            "duration_sec": [200],
-            "baseline_pred": [500.0],
-            "pred_p50": [210.0],
-            "pred_p90": [600.0],
-            "is_cut_0659": [False],
-            "is_cut_2259": [False],
-            "is_max_duration": [False],
-            "unit": ["seconds"],
-        }
-    ).write_parquet(full_dir / ARTIFACT_BY_KEY["duration_test"].rel_path)
-    dm_p = full_dir / ARTIFACT_BY_KEY["duration_metrics"].rel_path
-    dm_d = json.loads(dm_p.read_text(encoding="utf-8"))
-    dm_d["test_size"] = 1
-    _write_json(dm_p, dm_d)
-    pl.DataFrame(
-        {
-            "user_id": ["u_edge"],
-            "start_time": [datetime(2014, 11, 2, 12, 0)],
-            "next_start_time": [datetime(2014, 11, 2, 12, 5)],
-            "current_station_id": [10],
-            "next_station_id": [10],
-            "is_moved": [False],
-            "history_status": ["warm_user"],
-            "top_k_predictions": [[20, 10]],
-            "top_k_scores": [[0.6, 0.4]],
-            "baseline_markov_top_k": [[10, 20]],
-            "hit_at_1": [False],
-            "hit_at_3": [True],
-            "hit_at_5": [True],
-        }
-    ).write_parquet(full_dir / ARTIFACT_BY_KEY["next_station_test"].rel_path)
-    at_edge = AppTest.from_file(app_path, default_timeout=20)
-    at_edge.run()
-    at_edge.sidebar.radio[0].set_value(at_edge.sidebar.radio[0].options[2]).run()
-    assert not at_edge.exception
+    nb_path = repo_root / "notebooks" / "009_demo_showcase.ipynb"
+    assert nb_path.is_file()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert len(nb.get("cells", [])) >= 10
 
-    # 2. Пустой каталог (все 25 файлов отсутствуют) — понятные warning без падений!
-    empty_dir = tmp_path / "empty"
-    empty_dir.mkdir()
-    monkeypatch.setenv("TELECOM_DEMO_ROOT", str(empty_dir))
-    at_empty = AppTest.from_file(app_path, default_timeout=20)
-    at_empty.run()
-    assert not at_empty.exception
-    assert len(at_empty.warning) >= 1
-    for opt in at_empty.sidebar.radio[0].options:
-        at_empty.sidebar.radio[0].set_value(opt).run()
-        assert not at_empty.exception
+    for cell in nb["cells"]:
+        src_text = "".join(cell.get("source", []))
+        for phrase in forbidden_phrases:
+            assert phrase not in src_text
+        if cell.get("cell_type") == "markdown":
+            assert issue_ref_re.search(src_text) is None
+        for out in cell.get("outputs", []):
+            chunks: list[str] = []
+            if "text" in out:
+                txt = out["text"]
+                chunks.append("".join(txt) if isinstance(txt, list) else str(txt))
+            data = out.get("data", {})
+            if isinstance(data, dict):
+                for mime in ("text/plain", "text/html"):
+                    if mime in data:
+                        val = data[mime]
+                        chunks.append(
+                            "".join(val) if isinstance(val, list) else str(val)
+                        )
+            joined = "\n".join(chunks)
+            assert issue_ref_re.search(joined) is None
+            for phrase in forbidden_phrases:
+                assert phrase not in joined
