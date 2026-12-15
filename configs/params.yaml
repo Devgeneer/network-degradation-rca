@@ -136,3 +136,36 @@ anomalies:
     max_samples: 512
     max_oscillation_reversals_fit: 2
     random_state: 42
+
+tower_load:
+  metric: unique_users
+  unit: users
+  aggregation_step: 1h
+  horizon: 1h
+  baseline: seasonal_naive (lag_168)
+  model: CatBoostRegressor
+  features:
+  - hour
+  - dayofweek
+  - is_weekend
+  - lag_1
+  - lag_2
+  - lag_3
+  - lag_24
+  - lag_168
+  - rolling_mean_24
+  - rolling_max_24
+  cat_features:
+  - station_id
+  target: target
+  model_params:
+    iterations: 500
+    depth: 6
+    learning_rate: 0.05
+    loss_function: RMSE
+    eval_metric: RMSE
+    early_stopping_rounds: 100
+    random_seed: 42
+  p90_threshold_train: 2.0
+  train_sample_size: 7799310
+  stations_count: 2707
