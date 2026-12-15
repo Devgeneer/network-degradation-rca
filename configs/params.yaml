@@ -191,3 +191,21 @@ next_station:
     loss_function: Logloss
     random_seed: 42
 
+demo:
+  figures_dir: reports/figures/demo
+  seed: 42
+  tower_load_hero_station_id: 909
+  tower_load_window_start: '2014-11-22T00:00:00'
+  tower_load_window_end: '2014-11-29T00:00:00'
+  coherent_agreement_station_id: 909
+  coherent_agreement_date: '2014-11-25'
+  coherent_counterexample_station_id: 2743
+  coherent_counterexample_date: '2014-11-25'
+  downtime_preferred_stations:
+  - 2743
+  - 2473
+  - 2543
+  - 803
+  downtime_preferred_episode_id: '2743:17089'
+
+
