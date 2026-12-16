@@ -9,8 +9,9 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -946,40 +947,34 @@ def inspect_artifacts(
         spec.key: _check_single_artifact(root, spec) for spec in ARTIFACT_SPECS
     }
 
-    if check_report_row_counts:
-        if statuses["duration_test"].is_ok and statuses["duration_metrics"].is_ok:
-            dm = load_json_report(root, "duration_metrics")
-            expected = int(dm["test_size"])
-            actual = statuses["duration_test"].row_count
-            if actual != expected:
-                spec = statuses["duration_test"].spec
-                statuses["duration_test"] = ArtifactStatus(
-                    spec=spec,
-                    state="invalid_values",
-                    row_count=actual,
-                    message=(
-                        f"Расхождение числа строк {spec.rel_path}: "
-                        f"в файле {actual:,}, в отчёте {expected:,}. "
-                        f"Пересчитайте: {spec.producer_hint}"
-                    ),
-                )
+    if not check_report_row_counts:
+        return statuses
 
-        if statuses["tower_load_test"].is_ok and statuses["tower_load_metrics"].is_ok:
-            tm = load_json_report(root, "tower_load_metrics")
-            expected = int(tm["test_size"])
-            actual = statuses["tower_load_test"].row_count
-            if actual != expected:
-                spec = statuses["tower_load_test"].spec
-                statuses["tower_load_test"] = ArtifactStatus(
-                    spec=spec,
-                    state="invalid_values",
-                    row_count=actual,
-                    message=(
-                        f"Расхождение числа строк {spec.rel_path}: "
-                        f"в файле {actual:,}, в отчёте {expected:,}. "
-                        f"Пересчитайте: {spec.producer_hint}"
-                    ),
-                )
+    for table, report, field in (
+        ("stations", "etl_report", "known_stations"),
+        ("sessions_index", "etl_report", "output_rows"),
+        ("clustering_profiles", "clustering_metrics", "selected_k"),
+        ("duration_test", "duration_metrics", "test_size"),
+        ("next_station_test", "next_station_metrics", "test_valid_pairs"),
+        ("tower_load_test", "tower_load_metrics", "test_size"),
+        ("anomalies_user_test", "anomalies_metrics", "test/user_incidents_total_5ch"),
+    ):
+        status = statuses[table]
+        if not status.is_ok or not statuses[report].is_ok:
+            continue
+        expected = load_json_report(root, report)[field]
+        if status.row_count != expected:
+            spec = status.spec
+            statuses[table] = ArtifactStatus(
+                spec=spec,
+                state="invalid_values",
+                row_count=status.row_count,
+                message=(
+                    f"Расхождение числа строк {spec.rel_path}: "
+                    f"в файле {status.row_count}, в отчёте {expected}. "
+                    f"Пересчитайте: {spec.producer_hint}"
+                ),
+            )
 
     return statuses
 
@@ -1391,6 +1386,44 @@ def select_duration_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
     return pl.concat(picked, how="vertical")
 
 
+def next_station_hit_rates(
+    root: Path, report: dict[str, Any]
+) -> tuple[list[float], list[float]]:
+    """Считает Top-1/3/5 по спискам текущего прогона для всех пар и при смене БС."""
+    pairs = pl.scan_parquet(root / ARTIFACT_BY_KEY["next_station_test"].rel_path)
+    moved = pl.col("next_station_id") != pl.col("current_station_id")
+    hits = {
+        k: pl.col("top_k_predictions")
+        .list.head(k)
+        .list.contains(pl.col("next_station_id"))
+        for k in (1, 3, 5)
+    }
+    mismatches = [moved != pl.col("is_moved")]
+    mismatches.extend(hit != pl.col(f"hit_at_{k}") for k, hit in hits.items())
+    stats = (
+        pairs.select(
+            pl.len().alias("pairs"),
+            moved.sum().alias("moved"),
+            pl.any_horizontal(mismatches).fill_null(True).any().alias("inconsistent"),
+            *(hit.mean().alias(f"all_{k}") for k, hit in hits.items()),
+            *(hit.filter(moved).mean().alias(f"moved_{k}") for k, hit in hits.items()),
+        )
+        .collect()
+        .row(0, named=True)
+    )
+    if (
+        stats["inconsistent"]
+        or not stats["moved"]
+        or stats["pairs"] != report["test_valid_pairs"]
+        or stats["moved"] != report["test_n_moved_station"]
+    ):
+        raise ValueError(
+            "Пары или попадания не согласованы с данными. "
+            "Повторите расчёт 005_next_station.ipynb."
+        )
+    return [stats[f"all_{k}"] for k in hits], [stats[f"moved_{k}"] for k in hits]
+
+
 def select_next_station_examples(root: Path, *, seed: int = 42) -> pl.DataFrame:
     """Отбирает иллюстративные примеры прогноза следующей БС по всему ноябрю."""
     path = root / ARTIFACT_BY_KEY["next_station_test"].rel_path
@@ -1574,6 +1607,36 @@ def load_downtime_episode_trajectory(root: Path, episode_id: str) -> pl.DataFram
             "is_reactive_alert_tick"
         ),
     )
+
+
+def validate_watch_example(episode: dict[str, Any], trajectory: pl.DataFrame) -> float:
+    """Сверяет первый watch с прогнозом на тот же момент, без знания конца паузы."""
+    signal_time = episode["first_signal_time"]
+    elapsed = episode["first_signal_elapsed_min"]
+    rows = trajectory.filter(pl.col("prediction_time") == signal_time)
+    if (
+        rows.height != 1
+        or signal_time != episode["silence_start"] + timedelta(minutes=elapsed)
+        or rows["elapsed_min"].item() != elapsed
+        or any(
+            rows[key].item() != episode[key]
+            for key in ("station_id", "episode_id", "threshold_p90", "threshold_p95")
+        )
+        or rows["predicted_remaining_min"].item()
+        != episode["predicted_remaining_at_signal"]
+    ):
+        raise ValueError(
+            f"Сигнал эпизода {episode['episode_id']} не совпадает с траекторией"
+        )
+    total = float(rows["expected_total_catboost_min"].item())
+    if (
+        not math.isfinite(total)
+        or total <= episode["threshold_p95"]
+        or total < 120
+        or elapsed >= episode["threshold_p90"]
+    ):
+        raise ValueError(f"Нарушено условие watch до P90: {episode['episode_id']}")
+    return total
 
 
 def format_downtime_ground_truth_label(is_anomalous_prolonged: bool | None) -> str:

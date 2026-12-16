@@ -68,11 +68,13 @@ python -m telecom_ml.etl
 
 ### Сводный демонстрационный ноутбук
 
-Откройте [`notebooks/009_demo_showcase.ipynb`](notebooks/009_demo_showcase.ipynb) в виртуальном окружении `.venv` (VS Code / Jupyter) и выполните все ячейки с чистого ядра (*Restart & Run All*).
+**Просмотр без установки:** откройте [ноутбук с сохранёнными результатами](notebooks/009_demo_showcase.ipynb) или [шесть графиков](reports/figures/demo/). Сценарий ведёт от проверки полноты журнала до решения оператора: когда проверить сбор данных, а когда — конкретную станцию. Сигнал о затяжной паузе не подтверждает отказ оборудования.
 
-Ноутбук читает готовые результаты предыдущих шагов (`data/processed/stations.parquet`, опциональный `data/processed/sessions.parquet`, таблицы `data/artifacts/{clustering,session_duration,next_station,tower_load,anomalies,downtime}/*`, включая экспорт тестовых прогнозов тишины через `python scripts/run_downtime_test.py`, а также отчёты `reports/etl_report.json` и `reports/*_metrics.json`) и сохраняет 6 иллюстраций `16:9` в `reports/figures/demo/`. При отсутствии файла или обязательных колонок `telecom_ml.demo` выводит команду/ноутбук для расчёта вместо подстановки произвольных чисел.
+**Пересчёт в `.venv`:**
 
-PNG в `reports/figures/demo/` и встроенные изображения ноутбука — снимки предыдущего запуска, **не результат запуска на чистом клоне**: исходные Parquet-артефакты исключены из Git. Для повторной проверки рисунков нужно сначала получить исходные данные и выполнить шаги расчёта выше; если артефактов нет, новый запуск выведет диагностику и не построит рисунки. Числовые сводки проверяйте по версионируемым JSON-отчётам; рисунки и сигналы детекторов сами по себе не подтверждают аварию сети.
+1. Выполните [быстрый старт](#быстрый-старт). `bootstrap.py` получает 12 файлов Excel, ETL создаёт `data/processed/{stations,sessions}.parquet` и `reports/etl_report.json`.
+2. Из корня проекта выполните ноутбуки `003` → `004` → `005` → `006` → `007` → `008`, затем `python scripts/run_downtime_test.py` и `008b`. Каждый ноутбук запускайте с чистого ядра. Эти шаги создают `reports/*_metrics.json` и таблицы в `data/artifacts/`: `clustering/cluster_profiles.parquet`, `test_predictions.parquet` в `session_duration`, `next_station` и `tower_load`, `anomalies/test_user_incidents.parquet`, `downtime/test_model_predictions.parquet` и `downtime/test_early_warning_signals.parquet`.
+3. Выполните **Restart & Run All** в `009_demo_showcase.ipynb`. Ноутбук не обучает модели: он читает результаты и сохраняет шесть PNG в `reports/figures/demo/`. Если таблицы нет или её схема устарела, соответствующий раздел укажет, какой расчёт выполнить. Ранее сохранённые PNG при пропуске раздела не обновляются. Таблицы и модели в Git не хранятся.
 
 ### Сводка результатов по задачам (`#4–#10`)
 
