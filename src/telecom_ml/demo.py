@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -927,7 +926,7 @@ def _check_single_artifact(root: Path, spec: ArtifactSpec) -> ArtifactStatus:
             row_count=df_csv.height,
             message=f"OK ({df_csv.height:,} строк)",
         )
-    except Exception as exc:
+    except (OSError, UnicodeError, ValueError, pl.exceptions.PolarsError) as exc:
         return ArtifactStatus(
             spec=spec,
             state="unreadable",
@@ -1463,12 +1462,9 @@ def load_tower_load_window(
         .collect()
     )
     if full_st.is_empty():
-        return full_st, {
-            "station_mae_model": math.nan,
-            "station_mae_baseline": math.nan,
-            "station_zero_share": math.nan,
-            "station_hours": 0.0,
-        }
+        raise ValueError(
+            f"БС {station_id} отсутствует в прогнозах почасовой активности"
+        )
 
     st_mae_model = float(
         full_st.select((pl.col("target") - pl.col("pred")).abs().mean()).item() or 0.0
@@ -1481,6 +1477,10 @@ def load_tower_load_window(
     window = full_st.filter(
         (pl.col("hour_start") >= start) & (pl.col("hour_start") < end)
     )
+    if window.is_empty():
+        raise ValueError(
+            f"Нет прогнозов БС {station_id} за {start.isoformat()} .. {end.isoformat()}"
+        )
     return window, {
         "station_mae_model": st_mae_model,
         "station_mae_baseline": st_mae_base,
