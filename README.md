@@ -6,7 +6,20 @@
 
 - [Выполненная демонстрация без установки](notebooks/009_demo_showcase.ipynb) · [шесть иллюстраций 16:9](reports/figures/demo/) · [отчёты и графики](reports/).
 - [Пример решения оператора](reports/figures/demo/06_downtime_early_warning.png): на БС 2743 ранний сигнал пришёл за три часа до реактивного. Модель при этом недооценила остаток паузы на 225 минут. Время сигнала и точность прогноза — разные критерии.
-- [Подготовка презентации и видео на 5–7 минут (задача №13)](https://github.com/Devgeneer/network-degradation-rca/issues/13). Презентация и запись пока не опубликованы.
+- [Подготовка презентации и видео на 5–7 минут (задача №13)](https://github.com/Devgeneer/network-degradation-rca/issues/13).
+
+- [Итоговая презентация проекта (PDF)](https://drive.google.com/file/d/1iIjhUBmgbh9haS_p0Ogo4eN9m4E7Lctl/view?usp=drivesdk)
+- [Итоговая презентация проекта (PowerPoint)](https://docs.google.com/presentation/d/1rkY9MN0ysNcLk2QvQ9S_d6QdnpxH-vMW/edit?usp=drivesdk&ouid=112101174479603804967&rtpof=true&sd=true)
+- [Видеопрезентация проекта](https://drive.google.com/file/d/1Cczy4UIPF8CViC0BBOOHmCWm18Hdj2Nx/view?usp=drivesdk)
+- [Резервная копия материалов — Яндекс Диск](https://disk.yandex.ru/d/U_t52d0cr0gSlQ)
+
+### Состав команды ДРИМ_ТИМ_V_2.0
+
+- Кавылкин Евгений
+- Колесник Матвей
+- Магомедов Аркадий
+- Полякова Полина
+- Чувиль Алина
 
 ## О задаче и цели исследования
 
